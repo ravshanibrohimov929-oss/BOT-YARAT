@@ -27660,7 +27660,7 @@ def br_seg_rect(x0, y0, x1, y1, rx, ry, rw, rh):
 
 class _BP:
     __slots__ = ("uid", "name", "team", "x", "y", "aim", "mx", "my", "fire", "pick", "hp", "sh", "ammo", "w",
-                 "cd", "alive", "kills", "place", "spec", "disc")
+                 "cd", "alive", "kills", "place", "spec", "disc", "rs")
 
     def __init__(self, uid, name, team, ammo):
         self.uid, self.name, self.team = uid, name, team
@@ -27679,6 +27679,7 @@ class _BP:
         self.place = 0
         self.spec = None
         self.disc = 0.0
+        self.rs = 0.0
 
 
 class RoyaleGame(HubGame):
@@ -27686,6 +27687,7 @@ class RoyaleGame(HubGame):
     desc = "PUBG kabi jang: 2–30 kishi, qurol va o'q-dori toping, kichrayuvchi doiradan qoching — oxirgi tirik qolgan yutadi!"
     min, max = 2, 30
     battle = True
+    nohome = True
     mode = "royale"
     ZONES = BR_ZONES
     START_AMMO = 60
@@ -27697,6 +27699,13 @@ class RoyaleGame(HubGame):
 
     def n_houses(self, W):
         return max(4, int(W * W / 260000))
+
+    def make_teams(self, users):
+        rt = getattr(self.room, "teams", None) or {}
+        return {u: rt.get(u, u) for u in users} if self.mode == "royale" else {u: u for u in users}
+
+    def map_extra(self):
+        return {}
 
     # ---- boshlash
     def start(self):
@@ -27712,8 +27721,7 @@ class RoyaleGame(HubGame):
         self.winners = []
         self.task = None
         users = [u for u in self.room.players if u > 0]
-        rt = getattr(self.room, "teams", None) or {}
-        teams = {u: rt.get(u, u) for u in users} if self.mode == "royale" else {u: u for u in users}
+        teams = self.make_teams(users)
         if len(set(teams.values())) < 2:
             teams = {u: u for u in users}
         self.pl = {u: _BP(u, self.room.players[u].name, teams[u], self.START_AMMO) for u in users}
@@ -27950,6 +27958,7 @@ class RoyaleGame(HubGame):
         msg = {"t": "bm", "W": self.W, "mode": self.mode, "me": uid, "team": {u: q.team for u, q in self.pl.items()},
                "walls": [[int(a), int(b), int(c), int(d)] for a, b, c, d in self.walls], "rocks": [[int(a), int(b), int(c)] for a, b, c in self.rocks],
                "names": {u: q.name for u, q in self.pl.items()}}
+        msg.update(self.map_extra())
         try:
             asyncio.get_running_loop().create_task(self.room.send_to(uid, msg))
         except RuntimeError:
@@ -28250,12 +28259,3378 @@ class DuelGame(RoyaleGame):
         return 4
 
 
+# ---------------------------------------------------------------- ⚡ Real vaqtli o'yinlar: poyga, futbol, bayroq olish
+class RtGame(HubGame):
+    """Server hisoblaydigan real vaqtli o'yinlar uchun umumiy asos (20 Hz)."""
+    TICK = 0.05
+    kind = ""
+    realtime = True
+
+    def start(self):
+        self.tm = -3.0
+        self.tick = 0
+        self.winners = []
+        self.res = []
+        self.draw = False
+        self.inputs = {}
+        self.task = None
+        self.setup()
+        self.task = asyncio.get_running_loop().create_task(self.run())
+        for u in [u for u in self.room.players if u > 0]:
+            self.send_map(u)
+
+    def stop(self):
+        self.over = True
+        self.cancel()
+        t = getattr(self, "task", None)
+        if t:
+            t.cancel()
+
+    def setup(self):
+        pass
+
+    def map_msg(self, uid):
+        return {}
+
+    def send_map(self, uid):
+        msg = self.map_msg(uid)
+        msg.update({"t": "rm", "k": self.kind, "me": uid})
+        try:
+            asyncio.get_running_loop().create_task(self.room.send_to(uid, msg))
+        except RuntimeError:
+            pass
+
+    def rejoin(self, uid):
+        self.send_map(uid)
+
+    def inp(self, uid, m):
+        try:
+            x, y, a = float(m.get("x", 0)), float(m.get("y", 0)), float(m.get("a", 0))
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(a)):
+            return
+        l = math.hypot(x, y)
+        if l > 1:
+            x, y = x / l, y / l
+        self.inputs[uid] = (x, y, a, bool(m.get("f")))
+
+    def get_in(self, uid):
+        return self.inputs.get(uid, (0.0, 0.0, 0.0, False))
+
+    def snap(self, uid):
+        return {}
+
+    def step(self, dt):
+        pass
+
+    async def _send(self, conn, msg):
+        try:
+            await conn.send(msg)
+        finally:
+            conn.bt_pend = max(0, getattr(conn, "bt_pend", 1) - 1)
+
+    def send_snaps(self):
+        for uid, pr in list(self.room.players.items()):
+            c = pr.conn
+            if c is None or uid < 0:
+                continue
+            if getattr(c, "bt_pend", 0) >= 3:
+                continue
+            c.bt_pend = getattr(c, "bt_pend", 0) + 1
+            m = self.snap(uid)
+            m["t"] = "rt"
+            asyncio.ensure_future(self._send(c, m))
+        self.after_snaps()
+
+    def after_snaps(self):
+        pass
+
+    async def run(self):
+        try:
+            nxt = hub_now()
+            while not self.over:
+                nxt += self.TICK
+                try:
+                    self.tick += 1
+                    self.tm += self.TICK
+                    self.step(self.TICK)
+                    self.send_snaps()
+                except Exception as ex:
+                    logging.exception(f"{self.key} step: {ex}")
+                    self.over = True
+                    self.room.after_game()
+                    self.room.changed()
+                    return
+                d = nxt - hub_now()
+                if d > 0:
+                    await asyncio.sleep(d)
+                else:
+                    nxt = hub_now()
+        except asyncio.CancelledError:
+            return
+
+    def finish(self, winners, res, draw=False):
+        if self.over:
+            return
+        self.over = True
+        self.winners, self.res, self.draw = winners, res, draw
+        self.room.win(winners)
+        self.room.after_game()
+        self.room.changed()
+
+    def view(self, uid):
+        v = {"phase": "over" if self.over else "play", "kind": self.kind}
+        v.update(self.extra_view())
+        if self.over:
+            v["res"], v["win"], v["draw"] = self.res, self.winners, self.draw
+        return v
+
+    def extra_view(self):
+        return {}
+
+
+# ------------------------------------------------ 🏁 Poyga
+class RaceGame(RtGame):
+    key, name, emoji = "race", "Poyga", "🏁"
+    desc = "Yuqoridan ko'rinadigan trek: gaz va tormoz, yog' dog'i va konuslardan qoching, boost oling — 3 aylanani birinchi tugatgan g'olib!"
+    min, max = 2, 10
+    kind = "race"
+    LAPS = 3
+    N = 180
+    HALF = 70.0
+
+    def setup(self):
+        rng, N = random.Random(), self.N
+        ph = [rng.uniform(0, math.tau) for _ in range(3)]
+        a1, a2, a3 = rng.uniform(0.10, 0.20), rng.uniform(0.05, 0.11), rng.uniform(0.02, 0.06)
+        R = 900.0
+        raw = []
+        for i in range(N):
+            th = i / N * math.tau
+            r = R * (1 + a1 * math.cos(2 * th + ph[0]) + a2 * math.cos(3 * th + ph[1]) + a3 * math.cos(5 * th + ph[2]))
+            raw.append((r * math.cos(th) * 1.25, r * math.sin(th) * 0.85))
+        mx, my = min(p[0] for p in raw), min(p[1] for p in raw)
+        self.cl = [(x - mx + 420, y - my + 420) for x, y in raw]
+        self.WW = int(max(p[0] for p in self.cl) + 420)
+        self.WH = int(max(p[1] for p in self.cl) + 420)
+        self.tan = []
+        for i in range(N):
+            a, b = self.cl[i], self.cl[(i + 1) % N]
+            self.tan.append(math.atan2(b[1] - a[1], b[0] - a[0]))
+        self.obs = []
+        idxs = list(range(14, N - 6, 11))
+        rng.shuffle(idxs)
+        for i in idxs[:15]:
+            kind = rng.choice("ooccb")
+            off = rng.uniform(-self.HALF + 34, self.HALF - 34)
+            nx, ny = -math.sin(self.tan[i]), math.cos(self.tan[i])
+            self.obs.append([kind, int(self.cl[i][0] + nx * off), int(self.cl[i][1] + ny * off), {"o": 30, "c": 14, "b": 28}[kind]])
+        self.car = {}
+        us = [u for u in self.room.players if u > 0]
+        rng.shuffle(us)
+        for k, u in enumerate(us):
+            idx = (N - 3 - (k // 2) * 4) % N
+            off = (-24 if k % 2 == 0 else 24)
+            nx, ny = -math.sin(self.tan[idx]), math.cos(self.tan[idx])
+            self.car[u] = {"x": self.cl[idx][0] + nx * off, "y": self.cl[idx][1] + ny * off, "h": self.tan[idx], "v": 0.0, "idx": idx, "pg": idx - N,
+                           "spin": 0.0, "sd": 1, "boost": 0.0, "fin": 0.0, "name": self.room.players[u].name, "cool": {}}
+        self.first_fin = None
+
+    def map_msg(self, uid):
+        return {"cl": [[int(x), int(y)] for x, y in self.cl], "hw": self.HALF, "obs": self.obs, "WW": self.WW, "WH": self.WH, "laps": self.LAPS,
+                "names": {u: c["name"] for u, c in self.car.items()}}
+
+    def step(self, dt):
+        N = self.N
+        if self.tm < 0:
+            return
+        for sub in range(2):
+            h = dt / 2
+            for u, c in self.car.items():
+                if c["fin"]:
+                    inp = (0.0, 0.0, 0.0, False)
+                else:
+                    inp = self.get_in(u)
+                steer, thr = max(-1.0, min(1.0, inp[0])), max(-1.0, min(1.0, -inp[1]))
+                v = c["v"]
+                if thr > 0:
+                    v += thr * 270 * h
+                elif thr < 0:
+                    v += thr * (460 if v > 0 else 150) * h
+                else:
+                    v -= math.copysign(min(abs(v), 70 * h), v)
+                v -= v * 0.30 * h
+                near = self.cl[c["idx"]]
+                off = math.hypot(c["x"] - near[0], c["y"] - near[1]) > self.HALF
+                vmax = (125.0 if off else 340.0) + (110.0 if c["boost"] > 0 else 0.0)
+                if v > vmax:
+                    v -= (v - vmax) * min(1.0, 3.5 * h)
+                v = max(-90.0, v)
+                turn = steer * 2.5 * max(-1.0, min(1.0, v / 140.0))
+                if c["spin"] > 0:
+                    turn += c["sd"] * 5.0
+                    c["spin"] -= h
+                c["boost"] = max(0.0, c["boost"] - h)
+                c["h"] += turn * h
+                c["x"] += math.cos(c["h"]) * v * h
+                c["y"] += math.sin(c["h"]) * v * h
+                c["x"] = min(max(c["x"], 30), self.WW - 30)
+                c["y"] = min(max(c["y"], 30), self.WH - 30)
+                for k in list(c["cool"]):
+                    c["cool"][k] -= h
+                    if c["cool"][k] <= 0:
+                        del c["cool"][k]
+                for oi, (kd, ox, oy, orr) in enumerate(self.obs):
+                    dx, dy = c["x"] - ox, c["y"] - oy
+                    if dx * dx + dy * dy > (orr + 16) ** 2:
+                        continue
+                    if kd == "o" and c["spin"] <= 0 and oi not in c["cool"]:
+                        c["spin"], c["sd"], c["cool"][oi] = 0.8, random.choice((-1, 1)), 1.5
+                        v *= 0.7
+                    elif kd == "c":
+                        d = math.hypot(dx, dy) or 1.0
+                        c["x"], c["y"] = ox + dx / d * (orr + 17), oy + dy / d * (orr + 17)
+                        v *= 0.45
+                    elif kd == "b" and oi not in c["cool"]:
+                        c["boost"], c["cool"][oi] = 1.2, 1.0
+                        v = max(v, 330.0)
+                c["v"] = v
+            ids = list(self.car)
+            for i in range(len(ids)):
+                for j in range(i + 1, len(ids)):
+                    a, b = self.car[ids[i]], self.car[ids[j]]
+                    dx, dy = b["x"] - a["x"], b["y"] - a["y"]
+                    d = math.hypot(dx, dy)
+                    if d < 34:
+                        if d < 1e-6:
+                            dx, dy, d = 1.0, 0.0, 1.0
+                        k = (34 - d) / 2 / d
+                        a["x"] -= dx * k
+                        a["y"] -= dy * k
+                        b["x"] += dx * k
+                        b["y"] += dy * k
+                        a["v"] *= 0.93
+                        b["v"] *= 0.93
+        for u, c in self.car.items():
+            best, bd = c["idx"], 1e18
+            for o in range(-6, 15):
+                i = (c["idx"] + o) % N
+                d = (self.cl[i][0] - c["x"]) ** 2 + (self.cl[i][1] - c["y"]) ** 2
+                if d < bd:
+                    best, bd = i, d
+            delta = (best - c["idx"]) % N
+            if delta > N / 2:
+                delta -= N
+            c["pg"] += delta
+            c["idx"] = best
+            if not c["fin"] and c["pg"] >= self.LAPS * N:
+                c["fin"] = max(0.1, self.tm)
+                if self.first_fin is None:
+                    self.first_fin = self.tm
+        self.check_end()
+
+    def order(self):
+        return sorted(self.car, key=lambda u: (0, self.car[u]["fin"]) if self.car[u]["fin"] else (1, -self.car[u]["pg"]))
+
+    def check_end(self):
+        if self.over:
+            return
+        done = all(c["fin"] for c in self.car.values())
+        if done or (self.first_fin is not None and self.tm > self.first_fin + 25) or self.tm > 240:
+            od = self.order()
+            res = [[u, self.car[u]["name"], i + 1, int(self.car[u]["fin"]) if self.car[u]["fin"] else -1, 0] for i, u in enumerate(od)]
+            self.finish([od[0]] if od else [], res)
+
+    def snap(self, uid):
+        od = self.order()
+        me = self.car.get(uid)
+        return {"k": self.tick, "tm": round(self.tm, 1),
+                "cs": [[u, int(c["x"]), int(c["y"]), round(c["h"], 2), int(c["v"]), 1 if c["spin"] > 0 else 0, 1 if c["boost"] > 0 else 0] for u, c in self.car.items()],
+                "rk": od, "lp": min(self.LAPS, max(1, (me["pg"] // self.N) + 1)) if me else 1, "fin": me["fin"] if me else 0,
+                "pos": od.index(uid) + 1 if uid in od else 0}
+
+    def on_leave(self, uid):
+        c = self.car.get(uid)
+        if c and not c["fin"]:
+            c["pg"] = -10 ** 6
+            c["v"] = 0.0
+
+
+# ------------------------------------------------ ⚽ Mini-futbol
+class FutGame(RtGame):
+    key, name, emoji = "fut", "Mini-futbol 2v2 / 3v3", "⚽"
+    desc = "Kichik maydonda jamoaviy futbol: to'pni urib gol uring. 2 daqiqa, ko'p gol urgan jamoa yutadi. Toq bo'lsa kompyuter to'ldiradi."
+    min, max = 3, 6
+    kind = "fut"
+    W, H, GW = 520.0, 900.0, 160.0
+    PR, BRD = 21.0, 12.0
+    MATCH = 120.0
+    OT = 30.0
+
+    def setup(self):
+        us = [u for u in self.room.players if u > 0]
+        random.shuffle(us)
+        self.pl = {}
+        for i, u in enumerate(us):
+            self.pl[u] = self.mk(u, self.room.players[u].name, i % 2, False)
+        for _ in range(2):
+            if abs(sum(1 for p in self.pl.values() if p["t"] == 0) - sum(1 for p in self.pl.values() if p["t"] == 1)) > 0:
+                t = 0 if sum(1 for p in self.pl.values() if p["t"] == 0) < sum(1 for p in self.pl.values() if p["t"] == 1) else 1
+                bid = -100 - len(self.pl)
+                self.pl[bid] = self.mk(bid, "🤖 Bot", t, True)
+        self.score = [0, 0]
+        self.left = self.MATCH
+        self.ot = False
+        self.pause = 0.0
+        self.last = None
+        self.ev = []
+        self.goals = {}
+        self.ball = {"x": self.W / 2, "y": self.H / 2, "vx": 0.0, "vy": 0.0}
+        self.kickoff()
+
+    def mk(self, u, name, t, ai):
+        return {"u": u, "n": name, "t": t, "x": 0.0, "y": 0.0, "vx": 0.0, "vy": 0.0, "a": 0.0, "cd": 0.0, "ai": ai}
+
+    def kickoff(self):
+        for t in (0, 1):
+            mem = [p for p in self.pl.values() if p["t"] == t]
+            for i, p in enumerate(mem):
+                p["x"] = self.W * (i + 1) / (len(mem) + 1)
+                p["y"] = self.H * (0.74 if t == 0 else 0.26)
+                p["vx"] = p["vy"] = 0.0
+                p["a"] = -math.pi / 2 if t == 0 else math.pi / 2
+        b = self.ball
+        b["x"], b["y"], b["vx"], b["vy"] = self.W / 2, self.H / 2, 0.0, 0.0
+
+    def map_msg(self, uid):
+        p = self.pl.get(uid)
+        return {"W": self.W, "H": self.H, "GW": self.GW, "PR": self.PR, "BR": self.BRD, "team": p["t"] if p else 0,
+                "names": {u: q["n"] for u, q in self.pl.items()}, "teams": {u: q["t"] for u, q in self.pl.items()}}
+
+    def ai_in(self, p):
+        b = self.ball
+        gy = 0.0 if p["t"] == 0 else self.H
+        gx = self.W / 2
+        mates = [q for q in self.pl.values() if q["t"] == p["t"]]
+        nearest = min(mates, key=lambda q: (q["x"] - b["x"]) ** 2 + (q["y"] - b["y"]) ** 2)
+        if nearest is p or math.hypot(b["x"] - p["x"], b["y"] - p["y"]) < 160:
+            dx, dy = gx - b["x"], gy - b["y"]
+            l = math.hypot(dx, dy) or 1.0
+            tx, ty = b["x"] - dx / l * 30, b["y"] - dy / l * 30
+        else:
+            tx, ty = b["x"] * 0.6 + self.W * 0.2, self.H * (0.78 if p["t"] == 0 else 0.22) * 0.6 + b["y"] * 0.4
+        mx, my = tx - p["x"], ty - p["y"]
+        l = math.hypot(mx, my)
+        if l > 8:
+            mx, my = mx / l, my / l
+        else:
+            mx = my = 0.0
+        dist = math.hypot(b["x"] - p["x"], b["y"] - p["y"])
+        kick = dist < self.PR + self.BRD + 14 and ((gy - p["y"]) * (b["y"] - p["y"]) > -60)
+        return mx * 0.92, my * 0.92, math.atan2(gy - b["y"], gx - b["x"]), kick
+
+    def step(self, dt):
+        if self.tm < 0:
+            return
+        if self.pause > 0:
+            self.pause -= dt
+            if self.pause <= 0:
+                self.kickoff()
+            return
+        h = dt / 3
+        for _ in range(3):
+            self.sub(h)
+            if self.pause > 0:
+                break
+        if not self.ot:
+            self.left -= dt
+            if self.left <= 0:
+                if self.score[0] == self.score[1]:
+                    self.ot = True
+                    self.left = self.OT
+                else:
+                    self.end()
+        else:
+            self.left -= dt
+            if self.left <= 0:
+                self.end()
+
+    def sub(self, h):
+        W, H, R, BR = self.W, self.H, self.PR, self.BRD
+        for u, p in self.pl.items():
+            if p["ai"]:
+                mx, my, a, kick = self.ai_in(p)
+            else:
+                mx, my, a, kick = self.get_in(u)
+                if p["t"] == 1:
+                    pass
+            tx, ty = mx * 235.0, my * 235.0
+            k = min(1.0, 10.0 * h)
+            p["vx"] += (tx - p["vx"]) * k
+            p["vy"] += (ty - p["vy"]) * k
+            p["x"] = min(max(p["x"] + p["vx"] * h, R), W - R)
+            p["y"] = min(max(p["y"] + p["vy"] * h, R), H - R)
+            p["cd"] = max(0.0, p["cd"] - h)
+            if mx or my:
+                p["a"] = math.atan2(my, mx)
+            p["kick"] = kick
+            p["ka"] = a
+        ps = list(self.pl.values())
+        for i in range(len(ps)):
+            for j in range(i + 1, len(ps)):
+                a, b = ps[i], ps[j]
+                dx, dy = b["x"] - a["x"], b["y"] - a["y"]
+                d = math.hypot(dx, dy)
+                if d < 2 * R:
+                    if d < 1e-6:
+                        dx, dy, d = 1.0, 0.0, 1.0
+                    k = (2 * R - d) / 2 / d
+                    a["x"] -= dx * k
+                    a["y"] -= dy * k
+                    b["x"] += dx * k
+                    b["y"] += dy * k
+        b = self.ball
+        b["x"] += b["vx"] * h
+        b["y"] += b["vy"] * h
+        f = math.exp(-1.05 * h)
+        b["vx"] *= f
+        b["vy"] *= f
+        for p in ps:
+            dx, dy = b["x"] - p["x"], b["y"] - p["y"]
+            d = math.hypot(dx, dy)
+            if d < R + BR:
+                if d < 1e-6:
+                    dx, dy, d = 0.0, -1.0, 1.0
+                nx, ny = dx / d, dy / d
+                b["x"], b["y"] = p["x"] + nx * (R + BR + 0.5), p["y"] + ny * (R + BR + 0.5)
+                vn = (b["vx"] - p["vx"]) * nx + (b["vy"] - p["vy"]) * ny
+                if vn < 0:
+                    b["vx"] -= 1.6 * vn * nx
+                    b["vy"] -= 1.6 * vn * ny
+                self.last = p["u"]
+            if p["kick"] and p["cd"] <= 0 and d < R + BR + 18:
+                ang = math.atan2(dy, dx)
+                da = (p["ka"] - ang + math.pi) % math.tau - math.pi
+                if abs(da) > 1.4:
+                    p["ka"] = ang
+                b["vx"], b["vy"] = math.cos(p["ka"]) * 680.0, math.sin(p["ka"]) * 680.0
+                p["cd"] = 0.4
+                self.last = p["u"]
+                self.ev.append(["k", p["u"]])
+        gx0, gx1 = W / 2 - self.GW / 2, W / 2 + self.GW / 2
+        if b["x"] < BR:
+            b["x"], b["vx"] = BR, abs(b["vx"]) * 0.8
+        elif b["x"] > W - BR:
+            b["x"], b["vx"] = W - BR, -abs(b["vx"]) * 0.8
+        for top in (True, False):
+            if top and b["y"] < BR:
+                if gx0 + 4 < b["x"] < gx1 - 4:
+                    if b["y"] < -BR:
+                        return self.goal(0)
+                else:
+                    b["y"], b["vy"] = BR, abs(b["vy"]) * 0.8
+            elif not top and b["y"] > H - BR:
+                if gx0 + 4 < b["x"] < gx1 - 4:
+                    if b["y"] > H + BR:
+                        return self.goal(1)
+                else:
+                    b["y"], b["vy"] = H - BR, -abs(b["vy"]) * 0.8
+
+    def goal(self, team):
+        self.score[team] += 1
+        sc = self.last
+        if sc in self.pl and self.pl[sc]["t"] == team:
+            self.goals[sc] = self.goals.get(sc, 0) + 1
+        self.ev.append(["g", team, sc if sc in self.pl else 0])
+        self.pause = 2.6
+        if self.ot:
+            self.end()
+
+    def end(self):
+        if self.score[0] == self.score[1]:
+            win, draw = [], True
+        else:
+            wt = 0 if self.score[0] > self.score[1] else 1
+            win, draw = [u for u, p in self.pl.items() if p["t"] == wt and u > 0], False
+        res = []
+        for u, p in sorted(self.pl.items(), key=lambda kv: (-(self.score[kv[1]["t"]]), -self.goals.get(kv[0], 0))):
+            if u < 0 and not self.room.players.get(u):
+                pass
+            res.append([u, p["n"], 1 if (draw or u in win or (p["t"] == (0 if self.score[0] > self.score[1] else 1))) else 2, self.goals.get(u, 0), p["t"]])
+        self.finish(win, res, draw)
+
+    def after_snaps(self):
+        self.ev = []
+
+    def extra_view(self):
+        return {"sc": self.score}
+
+    def snap(self, uid):
+        b = self.ball
+        return {"k": self.tick, "tm": round(self.tm, 1), "ps": [[u, int(p["x"]), int(p["y"]), round(p["a"], 2)] for u, p in self.pl.items()],
+                "b": [int(b["x"]), int(b["y"])], "sc": self.score, "lf": int(max(0, self.left)), "ot": 1 if self.ot else 0, "pz": 1 if self.pause > 0 else 0, "ev": self.ev}
+
+    def on_leave(self, uid):
+        p = self.pl.pop(uid, None)
+        if not p or self.over:
+            return
+        if not any(q["t"] == p["t"] and q["u"] > 0 for q in self.pl.values()):
+            wt = 1 - p["t"]
+            win = [u for u, q in self.pl.items() if q["t"] == wt and u > 0]
+            self.score[wt] = max(self.score[wt], self.score[p["t"]] + 1)
+            res = [[u, q["n"], 1 if q["t"] == wt else 2, self.goals.get(u, 0), q["t"]] for u, q in self.pl.items()]
+            self.finish(win, res, False)
+
+
+class Fut1Game(FutGame):
+    key, name, emoji = "fut1", "Futbol 1 ga 1", "🥅"
+    desc = "Do'st bilan yakkama-yakka futbol: 2 daqiqa, ko'p gol urgan yutadi."
+    min = max = 2
+    kind = "fut"
+
+
+# ------------------------------------------------ 🚩 Bayroq olish
+class CtfGame(RoyaleGame):
+    key, name, emoji = "ctf", "Bayroq olish", "🚩"
+    desc = "Ikki jamoa: dushman bayrog'ini o'z bazangizga olib keling. 3 ochko yoki 5 daqiqa. O'lsangiz — 4 soniyada qayta tirilasiz!"
+    min, max = 2, 10
+    nohome = False
+    mode = "ctf"
+    ZONES = [(99999, 1, 1.0, 0.0)]
+    START_AMMO = 120
+    LOOT = 1.4
+    CAP, TL, RESP = 3, 300.0, 4.0
+
+    def world_size(self, n):
+        return 1700
+
+    def n_houses(self, W):
+        return 7
+
+    def make_teams(self, users):
+        us = list(users)
+        random.shuffle(us)
+        return {u: i % 2 for i, u in enumerate(us)}
+
+    def gen_map(self):
+        super().gen_map()
+        W = self.W
+        self.bases = [(230.0, W / 2), (W - 230.0, W / 2)]
+        rects = [(bx - 170, by - 170, 340, 340) for bx, by in self.bases]
+
+        def hit(x, y, w, h):
+            return any(x < rx + rw and rx < x + w and y < ry + rh and ry < y + h for rx, ry, rw, rh in rects)
+        self.walls = [w for w in self.walls if not hit(*w)]
+        self.rocks = [r for r in self.rocks if not hit(r[0] - r[2], r[1] - r[2], 2 * r[2], 2 * r[2])]
+        self.houses = [h for h in self.houses if not hit(*h)]
+        self.grid = {}
+        for x, y, w, h in self.walls:
+            self._gadd(("r", x, y, w, h), x, y, x + w, y + h)
+        for x, y, r in self.rocks:
+            self._gadd(("c", x, y, r), x - r, y - r, x + r, y + r)
+        self.fl = [{"s": "b", "x": bx, "y": by, "c": 0, "t": 0.0} for bx, by in self.bases]
+        self.score = [0, 0]
+
+    def map_extra(self):
+        return {"bases": [[int(x), int(y)] for x, y in self.bases], "cap": self.CAP}
+
+    def spawn_at(self, p):
+        bx, by = self.bases[p.team]
+        for _ in range(30):
+            x, y = bx + self.rng.uniform(-90, 90), by + self.rng.uniform(-120, 120)
+            if not self.blocked(x, y, BR_R + 2):
+                p.x, p.y = x, y
+                break
+        else:
+            p.x, p.y = bx, by
+        p.aim = 0.0 if p.team == 0 else math.pi
+
+    def gen_spawns(self):
+        for p in self.pl.values():
+            self.spawn_at(p)
+            p.rs = 0.0
+
+    def gen_zone(self):
+        super().gen_zone()
+
+    def kill(self, p, killer, wname):
+        if not p.alive:
+            return
+        for f in self.fl:
+            if f["s"] == "c" and f["c"] == p.uid:
+                f.update(s="d", x=p.x, y=p.y, c=0, t=0.0)
+                self.feed_ev.append(["f", f"🚩 {p.name} bayroqni tushirdi"])
+        super().kill(p, killer, wname)
+        p.rs = self.RESP
+
+    def step(self, dt):
+        if self.tm >= 0:
+            rp = self.room.players
+            for p in self.pl.values():
+                if not p.alive and p.rs > 0:
+                    pr = rp.get(p.uid)
+                    if pr is None or pr.conn is None:
+                        continue
+                    p.rs -= dt
+                    if p.rs <= 0:
+                        p.alive, p.hp, p.sh, p.w, p.cd = True, 100.0, 0.0, 0, 0.5
+                        p.ammo = max(p.ammo, 60)
+                        p.rs = 0.0
+                        self.spawn_at(p)
+        super().step(dt)
+        if self.tm < 0 or self.over:
+            return
+        for ti, f in enumerate(self.fl):
+            if f["s"] == "c":
+                c = self.pl.get(f["c"])
+                if c is None or not c.alive:
+                    f.update(s="d", t=0.0, c=0)
+                else:
+                    f["x"], f["y"] = c.x, c.y
+            if f["s"] == "d":
+                f["t"] += dt
+                if f["t"] > 15:
+                    f.update(s="b", x=self.bases[ti][0], y=self.bases[ti][1], t=0.0)
+                    self.feed_ev.append(["f", "🚩 Bayroq bazaga qaytdi"])
+            if f["s"] in ("b", "d"):
+                for p in self.pl.values():
+                    if not p.alive or (p.x - f["x"]) ** 2 + (p.y - f["y"]) ** 2 > 34 * 34:
+                        continue
+                    if p.team != ti:
+                        f.update(s="c", c=p.uid)
+                        self.feed_ev.append(["f", f"🚩 {p.name} bayroqni oldi!"])
+                        break
+                    if f["s"] == "d":
+                        f.update(s="b", x=self.bases[ti][0], y=self.bases[ti][1], t=0.0)
+                        self.feed_ev.append(["f", f"🛡 {p.name} bayroqni qaytardi"])
+                        break
+        for ti, f in enumerate(self.fl):
+            if f["s"] != "c":
+                continue
+            c = self.pl.get(f["c"])
+            if c and c.alive and self.fl[c.team]["s"] == "b" and (c.x - self.bases[c.team][0]) ** 2 + (c.y - self.bases[c.team][1]) ** 2 < 70 * 70:
+                self.score[c.team] += 1
+                f.update(s="b", x=self.bases[ti][0], y=self.bases[ti][1], c=0, t=0.0)
+                self.feed_ev.append(["f", f"🏆 {c.name} ochko keltirdi! {self.score[0]}:{self.score[1]}"])
+                self.dirty = True
+        self.check_end()
+
+    def check_end(self):
+        if self.over or self.tm < 0:
+            return
+        present = {p.team for p in self.pl.values() if p.uid in self.room.players}
+        if max(self.score) < self.CAP and self.tm < self.TL and len(present) >= 2:
+            return
+        if len(present) < 2:
+            wt = next(iter(present)) if present else None
+        elif self.score[0] == self.score[1]:
+            wt = None
+        else:
+            wt = 0 if self.score[0] > self.score[1] else 1
+        self.over = True
+        self.winners = [p.uid for p in self.pl.values() if p.team == wt] if wt is not None else []
+        self.draw = wt is None
+        for p in self.pl.values():
+            p.place = 1 if p.team == wt or wt is None else 2
+        self.room.win(self.winners)
+        self.room.after_game()
+        self.room.changed()
+
+    def snap(self, uid):
+        s = super().snap(uid)
+        p = self.pl[uid]
+        s["fl"] = [[f["s"], int(f["x"]), int(f["y"]), f["c"]] for f in self.fl]
+        s["sc"] = self.score
+        s["tl"] = int(max(0, self.TL - self.tm))
+        s["rs"] = round(p.rs, 1) if not p.alive else 0
+        return s
+
+    def on_leave(self, uid):
+        p = self.pl.get(uid)
+        if p and not self.over:
+            if p.alive:
+                self.kill(p, None, "chiqib ketdi")
+            p.rs = 0.0
+            self.check_end()
+
+    def view(self, uid):
+        v = {"phase": "over" if self.over else "play", "mode": "ctf", "W": getattr(self, "W", 0), "alive": 0, "dead": False, "sc": self.score}
+        if self.over:
+            res = sorted(self.pl.values(), key=lambda q: (q.place or 99, -q.kills))
+            v["res"] = [[q.uid, q.name, q.place, q.kills, q.team] for q in res]
+            v["win"] = self.winners
+            v["draw"] = self.draw
+        return v
+
+
+# ---------------------------------------------------------------- 🎯 Viktorina-turnir
+HUB_CUP_Q = [
+    # (toifa, savol, to'g'ri javob, [noto'g'ri javoblar])
+    ("📜 Tarix", "Amir Temur qaysi yilda tug'ilgan?", "1336", ["1405", "1220", "1370"]),
+    ("📜 Tarix", "Temuriylar davlatining poytaxti qaysi shahar edi?", "Samarqand", ["Buxoro", "Xiva", "Termiz"]),
+    ("📜 Tarix", "Mirzo Ulug'bek qaysi sohada mashhur bo'lgan?", "Astronomiya", ["Tibbiyot", "Arxitektura", "Dengizchilik"]),
+    ("📜 Tarix", "«Boburnoma» asarining muallifi kim?", "Zahiriddin Muhammad Bobur", ["Alisher Navoiy", "Amir Temur", "Mirzo Ulug'bek"]),
+    ("📜 Tarix", "O'zbekiston mustaqilligi qaysi yilda e'lon qilingan?", "1991", ["1989", "1992", "1995"]),
+    ("📜 Tarix", "Al-Xorazmiy qaysi fanning asoschisi hisoblanadi?", "Algebra", ["Geografiya", "Kimyo", "Biologiya"]),
+    ("📜 Tarix", "Ibn Sinoning mashhur tibbiy asari qanday nomlanadi?", "Tib qonunlari", ["Boburnoma", "Qutadg'u bilig", "Hayrat ul-abror"]),
+    ("📜 Tarix", "Buyuk Ipak yo'li G'arbni qaysi mamlakat bilan bog'lagan?", "Xitoy", ["Hindiston", "Braziliya", "Yaponiya"]),
+    ("📜 Tarix", "Alisher Navoiy qaysi shaharda tug'ilgan?", "Hirot", ["Samarqand", "Buxoro", "Toshkent"]),
+    ("📜 Tarix", "Registon maydoni qaysi shaharda joylashgan?", "Samarqand", ["Buxoro", "Xiva", "Qarshi"]),
+    ("📜 Tarix", "Imom Buxoriy qaysi sohadagi asari bilan mashhur?", "Hadis", ["Astronomiya", "Matematika", "She'riyat"]),
+    ("📜 Tarix", "O'zbekiston Konstitutsiyasi qaysi yilda qabul qilingan?", "1992", ["1991", "1994", "1990"]),
+    ("📜 Tarix", "«Go'ri Amir» maqbarasi qaysi shaharda?", "Samarqand", ["Toshkent", "Xiva", "Buxoro"]),
+    ("📜 Tarix", "Jaloliddin Manguberdi qaysi davlat hukmdori edi?", "Xorazmshohlar", ["Temuriylar", "Somoniylar", "Qoraxoniylar"]),
+    ("📜 Tarix", "O'zbekistonning birinchi Prezidenti kim?", "Islom Karimov", ["Shavkat Mirziyoyev", "Abdulla Oripov", "Anvar Alimov"]),
+    ("🌍 Geografiya", "O'zbekiston poytaxti qaysi shahar?", "Toshkent", ["Samarqand", "Buxoro", "Farg'ona"]),
+    ("🌍 Geografiya", "Orol dengizi qaysi ikki davlat hududida joylashgan?", "O'zbekiston va Qozog'iston", ["O'zbekiston va Eron", "Qirg'iziston va Tojikiston", "Turkmaniston va Afg'oniston"]),
+    ("🌍 Geografiya", "Dunyodagi eng baland tog' cho'qqisi qaysi?", "Everest", ["Elbrus", "Fudzi", "Monblan"]),
+    ("🌍 Geografiya", "Eng katta okean qaysi?", "Tinch okeani", ["Atlantika", "Hind", "Shimoliy Muz"]),
+    ("🌍 Geografiya", "Yer yuzidagi eng katta qit'a qaysi?", "Osiyo", ["Afrika", "Yevropa", "Shimoliy Amerika"]),
+    ("🌍 Geografiya", "Misrdagi mashhur daryo qaysi?", "Nil", ["Amazonka", "Dunay", "Volga"]),
+    ("🌍 Geografiya", "Yaponiya poytaxti qaysi shahar?", "Tokio", ["Pekin", "Seul", "Osaka"]),
+    ("🌍 Geografiya", "Fransiya poytaxti qaysi shahar?", "Parij", ["Lion", "Marsel", "Nitsa"]),
+    ("🌍 Geografiya", "Maydoni bo'yicha O'zbekistonning eng katta viloyati qaysi?", "Navoiy viloyati", ["Samarqand viloyati", "Farg'ona viloyati", "Xorazm viloyati"]),
+    ("🌍 Geografiya", "Qoraqalpog'iston Respublikasining poytaxti qaysi?", "Nukus", ["Urganch", "Qo'ng'irot", "Mo'ynoq"]),
+    ("🌍 Geografiya", "Sahroi Kabir qaysi qit'ada joylashgan?", "Afrika", ["Osiyo", "Avstraliya", "Janubiy Amerika"]),
+    ("🌍 Geografiya", "Eng kichik qit'a qaysi?", "Avstraliya", ["Yevropa", "Antarktida", "Afrika"]),
+    ("🌍 Geografiya", "Baykal ko'li qaysi mamlakatda?", "Rossiya", ["Xitoy", "Qozog'iston", "Mo'g'uliston"]),
+    ("🌍 Geografiya", "Italiya poytaxti qaysi shahar?", "Rim", ["Milan", "Venetsiya", "Neapol"]),
+    ("🌍 Geografiya", "Turkiya poytaxti qaysi shahar?", "Anqara", ["Istanbul", "Izmir", "Antalya"]),
+    ("🌍 Geografiya", "Farg'ona vodiysi O'zbekistondagi nechta viloyatni o'z ichiga oladi?", "3 ta", ["2 ta", "4 ta", "5 ta"]),
+    ("🎬 Kino va madaniyat", "«Titanik» filmining rejissyori kim?", "Jeyms Kemeron", ["Stiven Spilberg", "Kristofer Nolan", "Kventin Tarantino"]),
+    ("🎬 Kino va madaniyat", "«Garri Potter» kitoblari muallifi kim?", "Dj. K. Rouling", ["Dj. R. R. Tolkin", "Stiven King", "Rik Riordan"]),
+    ("🎬 Kino va madaniyat", "«Shrek» qanday turdagi film?", "Animatsion film", ["Hujjatli film", "Qo'rqinchli film", "Tarixiy film"]),
+    ("🎬 Kino va madaniyat", "Mikki Mauzni qaysi kompaniya yaratgan?", "Disney", ["Pixar", "DreamWorks", "Warner Bros"]),
+    ("🎬 Kino va madaniyat", "«O'tkan kunlar» romani muallifi kim?", "Abdulla Qodiriy", ["Cho'lpon", "Oybek", "G'afur G'ulom"]),
+    ("🎬 Kino va madaniyat", "«Alpomish» nima?", "Xalq dostoni", ["Roman", "Opera", "Falsafiy risola"]),
+    ("🎬 Kino va madaniyat", "Spider-Man (O'rgimchak odam)ning asl ismi nima?", "Piter Parker", ["Toni Stark", "Bryus Ueyn", "Klark Kent"]),
+    ("🎬 Kino va madaniyat", "Minecraft o'yinini qaysi kompaniya yaratgan?", "Mojang", ["Epic Games", "Valve", "Nintendo"]),
+    ("🎬 Kino va madaniyat", "Telegram messenjerining asoschisi kim?", "Pavel Durov", ["Mark Sukerberg", "Ilon Mask", "Bill Geyts"]),
+    ("🎬 Kino va madaniyat", "Navro'z qaysi fasl bayrami?", "Bahor", ["Yoz", "Kuz", "Qish"]),
+    ("🎬 Kino va madaniyat", "Palov (osh) tarkibida asosan qaysi don bo'ladi?", "Guruch", ["Arpa", "Makkajo'xori", "Grechka"]),
+    ("⚽ Sport", "Futbolda jamoadan maydonga nechta o'yinchi chiqadi?", "11", ["9", "10", "12"]),
+    ("⚽ Sport", "Olimpiya o'yinlari necha yilda bir marta o'tkaziladi?", "4 yilda", ["2 yilda", "3 yilda", "5 yilda"]),
+    ("⚽ Sport", "2022-yilgi FIFA Jahon chempionati qaysi mamlakatda o'tgan?", "Qatar", ["Rossiya", "Braziliya", "Fransiya"]),
+    ("⚽ Sport", "Lionel Messi qaysi mamlakat futbolchisi?", "Argentina", ["Portugaliya", "Braziliya", "Ispaniya"]),
+    ("⚽ Sport", "Shaxmat taxtasida nechta katak bor?", "64", ["56", "72", "81"]),
+    ("🔬 Umumiy bilim", "Suv dengiz sathida necha darajada qaynaydi?", "100°C", ["90°C", "120°C", "80°C"]),
+    ("🔬 Umumiy bilim", "Quyosh tizimidagi eng katta sayyora qaysi?", "Yupiter", ["Saturn", "Neptun", "Yer"]),
+    ("🔬 Umumiy bilim", "Voyaga yetgan odam tanasida nechta suyak bor?", "206", ["106", "306", "250"]),
+    ("🔬 Umumiy bilim", "Quruqlikdagi eng tez hayvon qaysi?", "Gepard", ["Arslon", "Ot", "Yo'lbars"]),
+    ("🔬 Umumiy bilim", "Havoning asosiy qismini qaysi gaz tashkil qiladi?", "Azot", ["Kislorod", "Karbonat angidrid", "Vodorod"]),
+    ("🔬 Umumiy bilim", "7 × 8 nechaga teng?", "56", ["54", "48", "64"]),
+    ("🔬 Umumiy bilim", "Qaysi sayyora «Qizil sayyora» deyiladi?", "Mars", ["Venera", "Merkuriy", "Saturn"]),
+    ("🔬 Umumiy bilim", "Oyga birinchi bo'lib qadam qo'ygan inson kim?", "Nil Armstrong", ["Yuriy Gagarin", "Buzz Oldrin", "Ilon Mask"]),
+    ("🔬 Umumiy bilim", "Kompyuterning «miyasi» deb qaysi qurilma aytiladi?", "Protsessor", ["Monitor", "Sichqoncha", "Klaviatura"]),
+    ("🔬 Umumiy bilim", "Dunyodagi eng katta sutemizuvchi hayvon qaysi?", "Ko'k kit", ["Fil", "Akula", "Jirafa"]),
+    ("🔬 Umumiy bilim", "Oltinning kimyoviy belgisi qanday?", "Au", ["Ag", "Go", "Fe"]),
+    ("🔬 Umumiy bilim", "Suvning kimyoviy formulasi qanday?", "H2O", ["CO2", "O2", "NaCl"]),
+    ("🔬 Umumiy bilim", "Yorug'likning vakuumdagi tezligi taxminan qancha?", "300 000 km/s", ["30 000 km/s", "3 000 km/s", "3 000 000 km/s"]),
+]
+
+
+class CupGame(HubGame):
+    key, name, emoji = "cup", "Viktorina-turnir", "🏆"
+    desc = "10 ta savol: tarix, geografiya, kino, sport. Tez va to'g'ri javob ko'proq ball beradi — turnir g'olibi aniqlanadi!"
+    min, max = 2, 10
+    TOTAL, TQ, TS = 10, 15.0, 4.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.sc = {u: 0 for u in self.p}
+        self.hits = {u: 0 for u in self.p}
+        qs = random.sample(HUB_CUP_Q, self.TOTAL)
+        self.qs = []
+        for cat, text, ok, bad in qs:
+            opts = [ok] + list(bad)
+            random.shuffle(opts)
+            self.qs.append((cat, text, opts, opts.index(ok)))
+        self.i = -1
+        self.phase = "q"
+        self.next_q()
+
+    def next_q(self):
+        self.i += 1
+        if self.i >= self.TOTAL:
+            return self.finish()
+        self.picks = {}
+        self.gain = {}
+        self.phase = "q"
+        self.t0 = hub_now()
+        self.deadline = hub_ms(self.TQ)
+        self.after("t", self.TQ, self.reveal)
+
+    def reveal(self):
+        if self.phase != "q":
+            return
+        ans = self.qs[self.i][3]
+        self.gain = {}
+        for u in self.p:
+            pk = self.picks.get(u)
+            if pk and pk[0] == ans:
+                frac = max(0.0, 1.0 - (pk[1] / self.TQ))
+                g = 100 + int(60 * frac)
+                self.sc[u] += g
+                self.hits[u] += 1
+                self.gain[u] = g
+        self.phase = "show"
+        self.deadline = hub_ms(self.TS)
+        self.after("t", self.TS, self.next_q)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        best = max(self.sc.values()) if self.sc else 0
+        self.room.win([u for u in self.p if self.sc[u] == best and best > 0])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if m.get("a") == "ans" and self.phase == "q" and uid in self.sc and uid not in self.picks:
+            try:
+                k = int(m.get("k"))
+            except (TypeError, ValueError):
+                return
+            if 0 <= k < 4:
+                self.picks[uid] = (k, hub_now() - self.t0)
+                if len(self.picks) >= len(self.p):
+                    self.reveal()
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            self.p.remove(uid)
+            if len(self.p) < 2 and self.phase != "over":
+                return self.finish()
+            if self.phase == "q" and len(self.picks) >= len(self.p):
+                self.reveal()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "sc": self.sc, "i": self.i + 1, "n": self.TOTAL, "deadline": getattr(self, "deadline", 0)}
+        if self.phase in ("q", "show") and 0 <= self.i < self.TOTAL:
+            cat, text, opts, ans = self.qs[self.i]
+            v.update({"cat": cat, "q": text, "opts": opts, "done": [u for u in self.p if u in self.picks],
+                      "mine": self.picks[uid][0] if uid in self.picks else None})
+            if self.phase == "show":
+                v.update({"ans": ans, "pk": {u: self.picks[u][0] for u in self.picks}, "gain": self.gain})
+        if self.phase == "over":
+            v["hits"] = self.hits
+        return v
+
+
+# ---------------------------------------------------------------- 🕵️ Qotilni top (detektiv)
+HUB_DET_ATTR = {
+    "c": ("👕 Kiyim rangi", ["qizil", "ko'k", "yashil", "qora", "sariq", "oq", "jigarrang", "binafsha", "kulrang", "pushti"]),
+    "j": ("📍 Qayerda edi", ["oshxonada", "bog'da", "kutubxonada", "omborda", "garajda", "tomda", "yerto'lada", "balkonda", "hovlida", "ayvonda"]),
+    "b": ("🧰 Qo'lidagi buyum", ["pichoq", "arqon", "bolta", "bolg'a", "tayoq", "qaychi", "shamdon", "kalit", "choynak", "soat"]),
+}
+HUB_DET_CASES = [
+    "Boy savdogar Karimboy kechasi o'z uyida o'ldirilgan holda topildi.", "Mahalla do'konining egasi Rustam aka ertalab do'konida o'lik topildi.",
+    "Mashhur kolleksioner Sodiq aka kutilmaganda g'oyib bo'ldi, uning xonasi esa buzib kirilgan.", "To'y kechasida oshpaz Hamid aka sirli ravishda yo'q bo'lib qoldi.",
+    "Bog'bon Ergash ota hovlida o'lik topildi. Eshik ichidan qulflangan edi.", "Qadimiy qo'lyozma egasi Anvar domla kutubxonada o'ldirilgan.",
+]
+
+
+class DetectiveGame(HubGame):
+    key, name, emoji = "detective", "Qotilni top", "🕵️"
+    desc = "Mafiyaga o'xshash, lekin dalillar bilan: har bir detektivda bitta haqiqiy ishora bor. Savol bering, javoblarni solishtiring — qotilning yolg'onini toping!"
+    min, max = 3, 10
+    T_CLUE, T_ASK, T_VOTE = 40.0, 28.0, 45.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        random.shuffle(self.p)
+        self.killer = random.choice(self.p)
+        self.attr = {k: random.sample(vals, len(self.p)) for k, (_, vals) in HUB_DET_ATTR.items()}
+        self.val = {u: {k: self.attr[k][i] for k in self.attr} for i, u in enumerate(self.p)}
+        keys = list(HUB_DET_ATTR)
+        self.clue = {}
+        det = [u for u in self.p if u != self.killer]
+        random.shuffle(det)
+        for i, u in enumerate(det):
+            k = keys[i % 3]
+            self.clue[u] = (k, self.val[self.killer][k])
+        self.case = random.choice(HUB_DET_CASES)
+        self.rounds = 3 if len(self.p) <= 5 else 2
+        self.rd = 0
+        self.log = []
+        self.asks = {}
+        self.votes = {}
+        self.begin("clue", self.T_CLUE, self.start_ask)
+
+    def begin(self, ph, sec, fn):
+        self.phase = ph
+        self.deadline = hub_ms(sec)
+        self.after("t", sec, fn)
+
+    def start_ask(self):
+        self.rd += 1
+        self.asks = {}
+        self.begin("ask", self.T_ASK, self.resolve)
+
+    def resolve(self):
+        if self.phase != "ask":
+            return
+        for u, (t, k) in self.asks.items():
+            if t not in self.val or u not in self.val:
+                continue
+            truth = self.val[t][k]
+            if t == self.killer:
+                pool = [x for x in HUB_DET_ATTR[k][1] if x != truth]
+                ans = random.choice(pool)
+            else:
+                ans = truth
+            self.log.append({"r": self.rd, "a": u, "t": t, "k": k, "v": ans})
+        self.asks = {}
+        if self.rd >= self.rounds:
+            self.begin("vote", self.T_VOTE, self.tally)
+        else:
+            self.begin("show", 4.0, self.start_ask)
+
+    def tally(self):
+        if self.phase != "vote":
+            return
+        cnt = {}
+        for t in self.votes.values():
+            cnt[t] = cnt.get(t, 0) + 1
+        top = max(cnt.values()) if cnt else 0
+        leaders = [u for u, c in cnt.items() if c == top]
+        self.caught = len(leaders) == 1 and leaders[0] == self.killer
+        self.counts = cnt
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        self.room.win([u for u in self.p if u != self.killer] if self.caught else [self.killer])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        a = m.get("a")
+        if uid not in self.p:
+            return
+        try:
+            t = int(m.get("u", 0))
+        except (TypeError, ValueError):
+            return
+        if a == "ask" and self.phase == "ask" and t in self.p and t != uid and m.get("k") in HUB_DET_ATTR:
+            self.asks[uid] = (t, m["k"])
+            if len(self.asks) >= len(self.p):
+                self.resolve()
+        elif a == "vote" and self.phase == "vote" and t in self.p and t != uid:
+            self.votes[uid] = t
+            if len(self.votes) >= len(self.p):
+                self.tally()
+
+    def on_leave(self, uid):
+        if uid not in self.p or self.phase == "over":
+            return
+        if uid == self.killer:
+            self.cancel()
+            self.phase = "over"
+            self.over = True
+            self.caught = True
+            self.counts = {}
+            self.room.win([u for u in self.p if u != uid])
+            self.room.after_game()
+            return
+        self.p.remove(uid)
+        self.asks.pop(uid, None)
+        self.votes.pop(uid, None)
+        if len(self.p) < 3:
+            self.cancel()
+            self.phase = "over"
+            self.over = True
+            self.caught = False
+            self.counts = {}
+            self.room.win([self.killer])
+            self.room.after_game()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "case": self.case, "rd": self.rd, "rounds": self.rounds, "deadline": self.deadline,
+             "attrs": {k: HUB_DET_ATTR[k][0] for k in HUB_DET_ATTR}, "log": self.log[-40:]}
+        if uid in self.val:
+            v["me"] = self.val[uid]
+            v["role"] = "k" if uid == self.killer else "d"
+            if uid in self.clue:
+                v["clue"] = list(self.clue[uid])
+            v["asked"] = list(self.asks[uid]) if uid in self.asks else None
+            v["voted"] = self.votes.get(uid)
+        v["done"] = [u for u in (self.asks if self.phase == "ask" else self.votes)]
+        if self.phase == "over":
+            v.update({"killer": self.killer, "caught": self.caught, "counts": self.counts, "all": self.val})
+        return v
+
+
+# ---------------------------------------------------------------- 🏰 Qal'a quramiz
+HUB_CASTLE = [("Poydevor", {"w": 2, "s": 2}), ("Devorlar", {"s": 4}), ("Minora", {"w": 2, "s": 2, "g": 1}), ("Darvoza", {"w": 3, "g": 1}), ("Qasr", {"g": 3, "s": 1, "w": 1})]
+HUB_RES = {"w": "🪵 Yog'och", "s": "🪨 Tosh", "g": "🪙 Oltin"}
+HUB_EVENTS = [("🐪 Karvon keldi: +1 tasodifiy resurs", 1), ("🌧 Yomg'ir: -1 tasodifiy resurs", -1), ("☀️ Tinch kun", 0), ("🎁 Usta sovg'a qildi: +1 tasodifiy resurs", 1), ("🏴‍☠️ Talonchilar: -1 tasodifiy resurs", -1), ("☀️ Tinch kun", 0)]
+
+
+class CastleGame(HubGame):
+    key, name, emoji = "castle", "Qal'a quramiz", "🏰"
+    desc = "Navbat bilan resurs yig'ing, savdo qiling, raqibdan o'g'irlang va 5 bosqichli qal'ani birinchi bo'lib qurib bitiring!"
+    min, max = 2, 4
+    TT = 35.0
+    MAXR = 40
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        random.shuffle(self.p)
+        self.res = {u: {"w": 2, "s": 2, "g": 1} for u in self.p}
+        self.built = {u: 0 for u in self.p}
+        self.turn_i = -1
+        self.rounds = 0
+        self.log = []
+        self.ev = None
+        self.nxt()
+
+    def say(self, t):
+        self.log.append(t)
+        self.log = self.log[-6:]
+
+    def cur(self):
+        return self.p[self.turn_i % len(self.p)] if self.p else None
+
+    def nxt(self):
+        if self.over or not self.p:
+            return
+        self.turn_i += 1
+        if self.turn_i % len(self.p) == 0:
+            self.rounds += 1
+            if self.rounds > self.MAXR:
+                return self.finish()
+        u = self.cur()
+        e = random.choice(HUB_EVENTS)
+        self.ev = e[0]
+        if e[1]:
+            r = random.choice("wsg")
+            if e[1] > 0:
+                self.res[u][r] += 1
+            elif self.res[u][r] > 0:
+                self.res[u][r] -= 1
+        self.phase = "turn"
+        self.did = False
+        self.deadline = hub_ms(self.TT)
+        self.after("t", self.TT, self.timeout)
+
+    def timeout(self):
+        u = self.cur()
+        if not self.did and u in self.res:
+            r = min("wsg", key=lambda k: self.res[u][k])
+            self.collect(u, r)
+            self.say(f"⏱ {self.name_of(u)} vaqtida tanlamadi — avtomatik yig'di")
+        self.nxt()
+
+    def collect(self, u, r):
+        self.res[u][r] += 2
+        b = random.choice("wsg")
+        self.res[u][b] += 1
+        return b
+
+    def cost_ok(self, u, cost):
+        return all(self.res[u][k] >= v for k, v in cost.items())
+
+    def end_turn(self):
+        self.did = True
+        self.cancel("t")
+        if self.over:
+            return
+        self.after("t", 0.9, self.nxt)
+
+    def act(self, uid, m):
+        if self.phase != "turn" or uid != self.cur() or self.did:
+            return
+        a, R = m.get("a"), self.res[uid]
+        nm = self.name_of(uid)
+        if a == "col" and m.get("r") in "wsg" and m.get("r"):
+            b = self.collect(uid, m["r"])
+            self.say(f"⛏ {nm}: +2 {HUB_RES[m['r']]}, +1 {HUB_RES[b]}")
+        elif a == "build":
+            if self.built[uid] >= len(HUB_CASTLE):
+                return
+            name, cost = HUB_CASTLE[self.built[uid]]
+            if not self.cost_ok(uid, cost):
+                return
+            for k, v in cost.items():
+                R[k] -= v
+            self.built[uid] += 1
+            self.say(f"🏗 {nm}: «{name}» qurildi! ({self.built[uid]}/{len(HUB_CASTLE)})")
+            if self.built[uid] >= len(HUB_CASTLE):
+                return self.finish(uid)
+        elif a == "trade":
+            f, t = m.get("f"), m.get("t")
+            if f in "wsg" and t in "wsg" and f and t and f != t and R[f] >= 2:
+                R[f] -= 2
+                R[t] += 1
+                self.say(f"🔁 {nm}: 2 {HUB_RES[f]} → 1 {HUB_RES[t]}")
+            else:
+                return
+        elif a in ("steal", "wreck"):
+            try:
+                t = int(m.get("u", 0))
+            except (TypeError, ValueError):
+                return
+            if t not in self.res or t == uid:
+                return
+            if a == "steal":
+                if R["g"] < 1:
+                    return
+                R["g"] -= 1
+                have = [k for k in "wsg" for _ in range(self.res[t][k])]
+                got = random.sample(have, min(2, len(have)))
+                for k in got:
+                    self.res[t][k] -= 1
+                    R[k] += 1
+                self.say(f"🥷 {nm} {self.name_of(t)} dan {len(got)} resurs o'g'irladi")
+            else:
+                if R["g"] < 3 or self.built[t] < 2:
+                    return
+                R["g"] -= 3
+                self.built[t] -= 1
+                self.say(f"💥 {nm} {self.name_of(t)} ning qal'asini buzdi (-1 bosqich)")
+        else:
+            return
+        self.end_turn()
+
+    def finish(self, winner=None):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        if winner is None:
+            best = max(self.p, key=lambda u: (self.built[u], sum(self.res[u].values())))
+            winner = best
+        self.winner = winner
+        self.room.win([winner])
+        self.room.after_game()
+
+    def on_leave(self, uid):
+        if uid not in self.p or self.phase == "over":
+            return
+        was = self.cur() == uid
+        i = self.p.index(uid)
+        self.p.remove(uid)
+        self.res.pop(uid, None)
+        self.built.pop(uid, None)
+        if len(self.p) < 2:
+            return self.finish(self.p[0] if self.p else None) if self.p else None
+        if i <= self.turn_i % (len(self.p) + 1) and not was:
+            self.turn_i -= 1
+        if was:
+            self.turn_i -= 1
+            self.cancel("t")
+            self.nxt()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "res": self.res, "built": self.built, "rounds": self.rounds, "max": self.MAXR,
+             "log": self.log, "ev": self.ev, "deadline": getattr(self, "deadline", 0),
+             "castle": [[n, c] for n, c in HUB_CASTLE], "turn": self.cur() if self.phase == "turn" else None, "did": getattr(self, "did", False)}
+        if self.phase == "over":
+            v["winner"] = self.winner
+        return v
+
+
+# ---------------------------------------------------------------- 🧟 Zombi himoyasi (kooperativ)
+class ZombieGame(RoyaleGame):
+    key, name, emoji = "zombie", "Zombi himoyasi", "🧟"
+    desc = "Hamma birga: to'lqin-to'lqin kelayotgan zombilarga qarshi turing. Mina va turel qo'ying, o'lgan do'stlar keyingi to'lqinda tiriladi. 10 to'lqinni o'tsangiz — g'alaba!"
+    min, max = 1, 8
+    nohome = False
+    mode = "zombie"
+    ZONES = [(99999, 1, 1.0, 0.0)]
+    START_AMMO = 100
+    LOOT = 1.3
+    WAVES = 10
+    ZT = {0: (40.0, 82.0, 9.0), 1: (24.0, 150.0, 6.0), 2: (170.0, 56.0, 20.0)}   # tur: (hp, tezlik, zarba)
+
+    def world_size(self, n):
+        return 1600
+
+    def n_houses(self, W):
+        return 6
+
+    def make_teams(self, users):
+        return {u: 0 for u in users}
+
+    def start(self):
+        self.zs_ = {}
+        self.zid = 0
+        self.traps = {}
+        self.tid = 0
+        self.wave = 0
+        self.queue = 0
+        self.qtypes = []
+        self.wstate = "rest"
+        self.wt = 5.0
+        self.spawn_cd = 0.0
+        self.coin = {}
+        self.victory = False
+        super().start()
+        for u in self.pl:
+            self.coin[u] = 40
+
+    def gen_spawns(self):
+        W = self.W
+        for i, p in enumerate(self.pl.values()):
+            a = i / max(1, len(self.pl)) * math.tau
+            for _ in range(30):
+                x, y = W / 2 + math.cos(a) * 60 + self.rng.uniform(-30, 30), W / 2 + math.sin(a) * 60 + self.rng.uniform(-30, 30)
+                if not self.blocked(x, y, BR_R + 2):
+                    p.x, p.y = x, y
+                    break
+            else:
+                p.x, p.y = W / 2, W / 2
+            p.aim = 0.0
+            p.rs = 0.0
+
+    def gen_map(self):
+        super().gen_map()
+        W = self.W
+        c = W / 2
+
+        def hit(x, y, w, h):
+            return x < c + 150 and c - 150 < x + w and y < c + 150 and c - 150 < y + h
+        self.walls = [w for w in self.walls if not hit(*w)]
+        self.rocks = [r for r in self.rocks if not hit(r[0] - r[2], r[1] - r[2], 2 * r[2], 2 * r[2])]
+        self.houses = [h for h in self.houses if not hit(*h)]
+        self.grid = {}
+        for x, y, w, h in self.walls:
+            self._gadd(("r", x, y, w, h), x, y, x + w, y + h)
+        for x, y, r in self.rocks:
+            self._gadd(("c", x, y, r), x - r, y - r, x + r, y + r)
+
+    def inp(self, uid, m):
+        super().inp(uid, m)
+        p = self.pl.get(uid)
+        pl = m.get("pl")
+        if p and p.alive and self.tm >= 0 and pl in ("m", "t"):
+            cost = 20 if pl == "m" else 70
+            mine = sum(1 for t in self.traps.values() if t["o"] == uid and t["k"] == pl)
+            if self.coin.get(uid, 0) >= cost and mine < (4 if pl == "m" else 2):
+                self.coin[uid] -= cost
+                self.tid += 1
+                x, y = p.x + math.cos(p.aim) * 34, p.y + math.sin(p.aim) * 34
+                if self.blocked(x, y, 14):
+                    x, y = p.x, p.y
+                self.traps[self.tid] = {"k": pl, "x": x, "y": y, "hp": 120.0, "o": uid, "ammo": 90, "cd": 0.0}
+                self.pev.setdefault(uid, []).append(["p", pl])
+
+    # ---- to'lqinlar
+    def begin_wave(self):
+        self.wave += 1
+        n = len(self.pl)
+        total = 5 + self.wave * 3 + n * 2
+        types = []
+        for i in range(total):
+            r = self.rng.random()
+            t = 0
+            if self.wave >= 3 and r < min(0.35, 0.08 * self.wave):
+                t = 1
+            if self.wave >= 5 and r > 1 - min(0.25, 0.04 * self.wave):
+                t = 2
+            types.append(t)
+        if self.wave == self.WAVES:
+            types += [2, 2, 2]
+        self.qtypes = types
+        self.queue = len(types)
+        self.wstate = "fight"
+        self.wf = 0.0
+        self.wtotal = len(types)
+        for p in self.pl.values():
+            if not p.alive:
+                self.revive(p)
+        self.feed_ev.append(["f", f"🌊 {self.wave}-to'lqin boshlandi!"])
+        self.dirty = True
+
+    def revive(self, p):
+        al = [q for q in self.pl.values() if q.alive]
+        bx, by = (al[0].x, al[0].y) if al else (self.W / 2, self.W / 2)
+        p.alive, p.hp, p.sh, p.rs = True, 60.0, 0.0, 0.0
+        p.ammo = max(p.ammo, 50)
+        p.x, p.y = self.push_out(bx + self.rng.uniform(-40, 40), by + self.rng.uniform(-40, 40), BR_R)
+
+    def spawn_z(self):
+        t = self.qtypes.pop()
+        self.queue -= 1
+        W = self.W
+        side = self.rng.randrange(4)
+        a = self.rng.uniform(40, W - 40)
+        x, y = ((a, 10), (a, W - 10), (10, a), (W - 10, a))[side]
+        hp, sp, dm = self.ZT[t]
+        self.zid += 1
+        self.zs_[self.zid] = {"t": t, "x": float(x), "y": float(y), "hp": hp, "mx": hp, "sp": sp * self.rng.uniform(0.9, 1.1), "dm": dm, "cd": 0.0, "a": 0.0}
+
+    def hit_zombie(self, z, dmg, by):
+        z["hp"] -= dmg
+        if z["hp"] <= 0 and z.get("dead") is None:
+            z["dead"] = True
+            p = self.pl.get(by)
+            if p:
+                p.kills += 1
+                self.coin[by] = self.coin.get(by, 0) + (10 if z["t"] == 0 else 14 if z["t"] == 1 else 30)
+
+    def step(self, dt):
+        if self.tm >= 0 and not self.over:
+            self.zstep(dt)
+        super().step(dt)
+
+    def zstep(self, dt):
+        # o'qlar -> zombilar (asosiy dvigatel o'qlarni qayta ishlashidan oldin)
+        if self.zs_ and self.bl:
+            zl = list(self.zs_.values())
+            for b in self.bl:
+                if b[4] <= 0:
+                    continue
+                x0, y0 = b[0], b[1]
+                dx, dy = b[2] * dt, b[3] * dt
+                ln = math.hypot(dx, dy)
+                if ln > b[4]:
+                    f = b[4] / ln
+                    dx, dy = dx * f, dy * f
+                x1, y1 = x0 + dx, y0 + dy
+                bt = 2.0
+                for ob in self.obs_in(x0, y0, x1, y1):
+                    t = br_seg_rect(x0, y0, x1, y1, ob[1], ob[2], ob[3], ob[4]) if ob[0] == "r" else br_seg_circle(x0, y0, x1, y1, ob[1], ob[2], ob[3])
+                    if t is not None and t < bt:
+                        bt = t
+                hz = None
+                for z in zl:
+                    if z["hp"] <= 0 or abs(z["x"] - x0) > 400 or abs(z["y"] - y0) > 400:
+                        continue
+                    t = br_seg_circle(x0, y0, x1, y1, z["x"], z["y"], 15.0)
+                    if t is not None and t < bt:
+                        bt, hz = t, z
+                if hz is not None:
+                    self.hit_zombie(hz, b[5], b[6])
+                    self.pev.setdefault(b[6], []).append(["d"])
+                    b[4] = 0
+        # to'lqin boshqaruvi
+        alive_now = [p for p in self.pl.values() if p.alive]
+        if self.wstate == "rest":
+            self.wt -= dt
+            if self.wt <= 0:
+                if self.wave >= self.WAVES:
+                    return self.win_game()
+                self.begin_wave()
+        else:
+            self.spawn_cd -= dt
+            self.wf = getattr(self, "wf", 0.0) + dt
+            self.wtp = getattr(self, "wtp", 0.0) + dt
+            if self.wf > 60 and self.wtp >= 4.0 and alive_now:
+                self.wtp = 0.0
+                for z in self.zs_.values():
+                    tg = min(alive_now, key=lambda q: (q.x - z["x"]) ** 2 + (q.y - z["y"]) ** 2)
+                    if math.hypot(tg.x - z["x"], tg.y - z["y"]) > 650:
+                        a = self.rng.uniform(0, math.tau)
+                        z["x"], z["y"] = self.push_out(tg.x + math.cos(a) * 480, tg.y + math.sin(a) * 480, 13)
+            if self.queue > 0 and self.spawn_cd <= 0 and len(self.zs_) < 26:
+                self.spawn_z()
+                self.spawn_cd = max(0.25, 0.8 - self.wave * 0.05)
+            if self.queue <= 0 and not self.zs_:
+                self.wstate = "rest"
+                self.wt = 9.0
+                self.feed_ev.append(["f", f"✅ {self.wave}-to'lqin tugadi! Dam oling"])
+                for p in self.pl.values():
+                    self.coin[p.uid] = self.coin.get(p.uid, 0) + 15
+                    if p.alive:
+                        p.hp = min(100.0, p.hp + 25)
+                        p.ammo = min(150, p.ammo + 30)
+                self.dirty = True
+        alive = [p for p in self.pl.values() if p.alive]
+        # zombilar harakati
+        for zid, z in list(self.zs_.items()):
+            if z["hp"] <= 0:
+                del self.zs_[zid]
+                continue
+            tgt, bd = None, 1e18
+            for p in alive:
+                d = (p.x - z["x"]) ** 2 + (p.y - z["y"]) ** 2
+                if d < bd:
+                    tgt, bd = p, d
+            tt = None
+            for t in self.traps.values():
+                if t["k"] == "t":
+                    d = (t["x"] - z["x"]) ** 2 + (t["y"] - z["y"]) ** 2
+                    if d < bd and d < 90 * 90:
+                        tt, bd = t, d
+            z["cd"] -= dt
+            if tt is not None:
+                gx, gy = tt["x"], tt["y"]
+            elif tgt is not None:
+                gx, gy = tgt.x, tgt.y
+            else:
+                continue
+            dx, dy = gx - z["x"], gy - z["y"]
+            d = math.hypot(dx, dy) or 1.0
+            z["a"] = math.atan2(dy, dx)
+            if d > 26:
+                want = z["sp"] * dt
+                base = z["a"]
+                best = None
+                for off in (z.get("off", 0.0), 0.0, 0.7, -0.7, 1.4, -1.4, 2.1, -2.1):
+                    ax = base + off
+                    x, y = self.push_out(z["x"] + math.cos(ax) * want, z["y"] + math.sin(ax) * want, 13)
+                    mv = math.hypot(x - z["x"], y - z["y"])
+                    if mv >= want * 0.75:
+                        best = (x, y, off)
+                        break
+                if best is None:
+                    best = (x, y, 0.0)
+                z["x"], z["y"] = best[0], best[1]
+                z["off"] = best[2] * 0.97 if abs(best[2]) < 0.01 else best[2]
+            elif z["cd"] <= 0:
+                z["cd"] = 0.8
+                if tt is not None:
+                    tt["hp"] -= z["dm"]
+                else:
+                    self.hurt(tgt, z["dm"], None, "Zombi")
+                    self.pev.setdefault(tgt.uid, []).append(["h"])
+        # tuzoqlar
+        for tid, t in list(self.traps.items()):
+            if t["hp"] <= 0:
+                del self.traps[tid]
+                continue
+            if t["k"] == "m":
+                trig = any(z["hp"] > 0 and (z["x"] - t["x"]) ** 2 + (z["y"] - t["y"]) ** 2 < 26 * 26 for z in self.zs_.values())
+                if trig:
+                    for z in self.zs_.values():
+                        if (z["x"] - t["x"]) ** 2 + (z["y"] - t["y"]) ** 2 < 85 * 85:
+                            self.hit_zombie(z, 95, t["o"])
+                    self.feed_ev.append(["x2", int(t["x"]), int(t["y"])])
+                    del self.traps[tid]
+            else:
+                t["cd"] -= dt
+                t["hp"] -= 0.0
+                if t["cd"] <= 0 and t["ammo"] > 0:
+                    best, bd = None, 340.0 * 340.0
+                    for z in self.zs_.values():
+                        d = (z["x"] - t["x"]) ** 2 + (z["y"] - t["y"]) ** 2
+                        if z["hp"] > 0 and d < bd:
+                            best, bd = z, d
+                    if best is not None:
+                        t["cd"] = 0.28
+                        t["ammo"] -= 1
+                        self.hit_zombie(best, 13, t["o"])
+                        self.feed_ev.append(["tr", int(t["x"]), int(t["y"]), int(best["x"]), int(best["y"])])
+                if t["ammo"] <= 0:
+                    del self.traps[tid]
+        for zid, z in list(self.zs_.items()):
+            if z["hp"] <= 0:
+                del self.zs_[zid]
+
+    def kill(self, p, killer, wname):
+        super().kill(p, killer, wname)
+        p.rs = 0.0
+
+    def check_end(self):
+        if self.over or self.tm < 0:
+            return
+        if any(p.alive for p in self.pl.values()):
+            return
+        self.over = True
+        self.victory = False
+        self.winners = []
+        self.room.win([])
+        self.room.after_game()
+        self.room.changed()
+
+    def win_game(self):
+        if self.over:
+            return
+        self.over = True
+        self.victory = True
+        self.winners = [p.uid for p in self.pl.values()]
+        self.room.win(self.winners)
+        self.room.after_game()
+        self.room.changed()
+
+    def on_leave(self, uid):
+        p = self.pl.get(uid)
+        if p and not self.over:
+            if p.alive:
+                self.kill(p, None, "chiqib ketdi")
+            self.check_end()
+
+    def map_extra(self):
+        return {"waves": self.WAVES}
+
+    def snap(self, uid):
+        s = super().snap(uid)
+        p = self.pl[uid]
+        v = self.viewer_of(p)
+        lim = (BR_VIEW * 1.15) ** 2
+        s["zb"] = [[i, int(z["x"]), int(z["y"]), z["t"], int(100 * max(0, z["hp"]) / z["mx"]), round(z["a"], 1)] for i, z in self.zs_.items()
+                   if (z["x"] - v.x) ** 2 + (z["y"] - v.y) ** 2 <= lim]
+        s["tr"] = [[t["k"], int(t["x"]), int(t["y"]), int(t["hp"]), t["o"]] for t in self.traps.values() if (t["x"] - v.x) ** 2 + (t["y"] - v.y) ** 2 <= lim]
+        s["wv"] = [self.wave, len(self.zs_) + self.queue, getattr(self, "wtotal", 0), self.wstate, round(max(0.0, self.wt), 1)]
+        s["cn"] = self.coin.get(uid, 0)
+        s["tmt"] = [[q.uid, int(q.x), int(q.y)] for q in self.pl.values() if q.alive and q is not v]
+        s["dead"] = 0 if p.alive else 1
+        return s
+
+    def view(self, uid):
+        v = {"phase": "over" if self.over else "play", "mode": "zombie", "W": getattr(self, "W", 0), "alive": 0, "dead": False, "wave": self.wave}
+        if self.over:
+            res = sorted(self.pl.values(), key=lambda q: -q.kills)
+            v["res"] = [[q.uid, q.name, 1, q.kills, 0] for q in res]
+            v["win"] = self.winners
+            v["victory"] = self.victory
+        return v
+
+
+# ---------------------------------------------------------------- 🐍 Ilon
+class SnakeGame(RtGame):
+    key, name, emoji = "snake", "Ilon", "🐍"
+    desc = "Bitta maydonda ilonlar: ovqat yeb kattalashing, boshqa ilon tanasiga urilmang, boost bilan raqibni to'sib o'ldiring. 2,5 daqiqada eng uzun ilon yutadi!"
+    min, max = 2, 15
+    kind = "snake"
+    TICK = 0.1
+    MATCH = 150.0
+    SEG = 11.0
+
+    def setup(self):
+        self.rng = random.Random()
+        n = len([u for u in self.room.players if u > 0])
+        self.W = int(min(3000, 1300 + 110 * n))
+        self.sn = {}
+        for u in [u for u in self.room.players if u > 0]:
+            self.sn[u] = self.mk(u, self.room.players[u].name)
+        self.food = {}
+        self.fid = 0
+        for _ in range(int(self.W * self.W / 9000)):
+            self.add_food(self.rng.uniform(40, self.W - 40), self.rng.uniform(40, self.W - 40), 1)
+        self.left = self.MATCH
+        self.feed = []
+
+    def mk(self, u, name):
+        a = self.rng.uniform(0, math.tau)
+        x, y = self.rng.uniform(250, self.W - 250), self.rng.uniform(250, self.W - 250)
+        trail = [(x - math.cos(a) * i * 5.5, y - math.sin(a) * i * 5.5) for i in range(40, -1, -1)]
+        return {"u": u, "n": name, "x": x, "y": y, "a": a, "ta": a, "len": 12.0, "tr": trail, "alive": True, "rs": 0.0, "k": 0, "boost": False, "bd": 0.0, "best": 12, "deaths": 0}
+
+    def add_food(self, x, y, v):
+        self.fid += 1
+        self.food[self.fid] = [x, y, v]
+
+    def map_msg(self, uid):
+        return {"W": self.W, "names": {u: s["n"] for u, s in self.sn.items()}, "match": self.MATCH}
+
+    def inp(self, uid, m):
+        s = self.sn.get(uid)
+        if not s:
+            return
+        try:
+            x, y, a = float(m.get("x", 0)), float(m.get("y", 0)), float(m.get("a", s["a"]))
+        except (TypeError, ValueError):
+            return
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(a)):
+            return
+        s["ta"] = a
+        s["boost"] = bool(m.get("f"))
+
+    def body(self, s):
+        tr = s["tr"]
+        n = int(s["len"])
+        out = []
+        acc = 0.0
+        px, py = s["x"], s["y"]
+        for i in range(len(tr) - 1, -1, -1):
+            x, y = tr[i]
+            acc += math.hypot(x - px, y - py)
+            px, py = x, y
+            if acc >= self.SEG:
+                out.append((x, y))
+                acc -= self.SEG
+                if len(out) >= n:
+                    break
+        return out
+
+    def die(self, s, by):
+        if not s["alive"]:
+            return
+        s["alive"] = False
+        s["rs"] = 2.5
+        s["deaths"] += 1
+        b = self.body(s)
+        for i, (x, y) in enumerate(b):
+            if i % 2 == 0 and len(self.food) < 700:
+                self.add_food(x + self.rng.uniform(-6, 6), y + self.rng.uniform(-6, 6), 2)
+        self.add_food(s["x"], s["y"], 3)
+        k = self.sn.get(by)
+        if k and k is not s:
+            k["k"] += 1
+            self.feed.append(["k", k["n"], s["n"]])
+        else:
+            self.feed.append(["k", "", s["n"]])
+
+    def step(self, dt):
+        if self.tm < 0:
+            return
+        W = self.W
+        for s in self.sn.values():
+            if not s["alive"]:
+                s["rs"] -= dt
+                if s["rs"] <= 0:
+                    s.update(self.mk(s["u"], s["n"]) | {"k": s["k"], "deaths": s["deaths"], "best": s["best"]})
+                continue
+            d = (s["ta"] - s["a"] + math.pi) % math.tau - math.pi
+            s["a"] += max(-3.8 * dt, min(3.8 * dt, d))
+            sp = 135.0
+            if s["boost"] and s["len"] > 9:
+                sp = 235.0
+                s["bd"] += dt
+                if s["bd"] >= 0.3:
+                    s["bd"] = 0.0
+                    s["len"] -= 1
+                    if len(self.food) < 700:
+                        self.add_food(s["x"] - math.cos(s["a"]) * 20, s["y"] - math.sin(s["a"]) * 20, 1)
+            dist = sp * dt
+            steps = max(1, int(dist / 6))
+            for _ in range(steps):
+                s["x"] += math.cos(s["a"]) * dist / steps
+                s["y"] += math.sin(s["a"]) * dist / steps
+                last = s["tr"][-1]
+                if (s["x"] - last[0]) ** 2 + (s["y"] - last[1]) ** 2 >= 25:
+                    s["tr"].append((s["x"], s["y"]))
+            cap = int(s["len"] * (self.SEG / 5.0) * 1.3) + 12
+            if len(s["tr"]) > cap:
+                del s["tr"][:len(s["tr"]) - cap]
+            if s["x"] < 8 or s["y"] < 8 or s["x"] > W - 8 or s["y"] > W - 8:
+                self.die(s, None)
+        bodies = {u: self.body(s) for u, s in self.sn.items() if s["alive"]}
+        self.bd = bodies
+        for s in list(self.sn.values()):
+            if not s["alive"]:
+                continue
+            for fid, f in list(self.food.items()):
+                if abs(f[0] - s["x"]) < 20 and abs(f[1] - s["y"]) < 20:
+                    s["len"] += f[2] * 0.6
+                    del self.food[fid]
+            s["best"] = max(s["best"], int(s["len"]))
+            hit = None
+            for u, b in bodies.items():
+                if u == s["u"] or not self.sn[u]["alive"]:
+                    continue
+                for (x, y) in b:
+                    if (x - s["x"]) ** 2 + (y - s["y"]) ** 2 < 13 * 13:
+                        hit = u
+                        break
+                if hit:
+                    break
+            if hit:
+                self.die(s, hit)
+        while len(self.food) < int(W * W / 14000):
+            self.add_food(self.rng.uniform(40, W - 40), self.rng.uniform(40, W - 40), 1)
+        self.left -= dt
+        if self.left <= 0:
+            self.end()
+
+    def end(self):
+        order = sorted(self.sn.values(), key=lambda s: (-int(s["len"]) if s["alive"] else 0, -s["k"]))
+        order = sorted(self.sn.values(), key=lambda s: (-(int(s["len"]) if s["alive"] else 0), -s["k"]))
+        res = [[s["u"], s["n"], i + 1, s["k"], int(s["len"]) if s["alive"] else 0] for i, s in enumerate(order)]
+        self.finish([order[0]["u"]] if order else [], res)
+
+    def snap(self, uid):
+        me = self.sn.get(uid)
+        cx, cy = (me["x"], me["y"]) if me else (self.W / 2, self.W / 2)
+        lim = 760.0
+        ss = []
+        for u, s in self.sn.items():
+            if not s["alive"]:
+                continue
+            if abs(s["x"] - cx) > lim + 400 or abs(s["y"] - cy) > lim + 400:
+                continue
+            b = getattr(self, "bd", {}).get(u) or self.body(s)
+            pts = []
+            for i, (x, y) in enumerate(b):
+                if i % 2 == 0 and abs(x - cx) < lim + 60 and abs(y - cy) < lim + 60:
+                    pts += [int(x), int(y)]
+                elif i % 2 == 0:
+                    pts += [int(x), int(y)]
+            ss.append([u, int(s["x"]), int(s["y"]), round(s["a"], 2), 1 if s["boost"] else 0, int(s["len"]), pts[:180]])
+        fd = [[int(f[0]), int(f[1]), f[2]] for f in self.food.values() if abs(f[0] - cx) < lim and abs(f[1] - cy) < lim][:260]
+        top = sorted(((int(s["len"]), u) for u, s in self.sn.items() if s["alive"]), reverse=True)[:5]
+        ev, self.feed_out = self.feed, []
+        return {"k": self.tick, "tm": round(self.tm, 1), "ss": ss, "fd": fd, "lf": int(max(0, self.left)), "top": [[u, l] for l, u in top],
+                "me": [me["alive"], round(me["rs"], 1), me["k"], int(me["len"])] if me else [0, 0, 0, 0], "ev": ev}
+
+    def after_snaps(self):
+        self.feed = []
+
+    def on_leave(self, uid):
+        s = self.sn.get(uid)
+        if s:
+            if s["alive"]:
+                self.die(s, None)
+            s["rs"] = 1e9
+        if not self.over and sum(1 for u in self.sn if u in self.room.players) < 2:
+            self.end()
+
+
+# ---------------------------------------------------------------- 🏒 Aero-xokkey
+class HockeyGame(FutGame):
+    key, name, emoji = "hockey", "Aero-xokkey 2v2", "🏒"
+    desc = "Stol ustida shayba: o'z yarmingizda turib shaybani raqib darvozasiga uring. 2 daqiqa. Toq bo'lsa kompyuter to'ldiradi."
+    min, max = 3, 4
+    GW, PR, BRD = 190.0, 27.0, 15.0
+    MATCH = 120.0
+
+    def map_msg(self, uid):
+        m = super().map_msg(uid)
+        m["style"] = "hockey"
+        return m
+
+    def mk(self, u, name, t, ai):
+        return super().mk(u, name, t, ai)
+
+    def kickoff(self):
+        for t in (0, 1):
+            mem = [p for p in self.pl.values() if p["t"] == t]
+            for i, p in enumerate(mem):
+                p["x"] = self.W * (i + 1) / (len(mem) + 1)
+                p["y"] = self.H * (0.85 if t == 0 else 0.15)
+                p["vx"] = p["vy"] = 0.0
+        b = self.ball
+        b["x"], b["y"], b["vx"], b["vy"] = self.W / 2, self.H / 2, 0.0, 0.0
+
+    def ai_in(self, p):
+        b = self.ball
+        own_half = (b["y"] > self.H / 2) if p["t"] == 0 else (b["y"] < self.H / 2)
+        gy = 0.0 if p["t"] == 0 else self.H
+        mates = [q for q in self.pl.values() if q["t"] == p["t"]]
+        nearest = min(mates, key=lambda q: (q["x"] - b["x"]) ** 2 + (q["y"] - b["y"]) ** 2)
+        if own_half and nearest is p:
+            dx, dy = self.W / 2 - b["x"], gy - b["y"]
+            l = math.hypot(dx, dy) or 1.0
+            tx, ty = b["x"] - dx / l * 30, b["y"] - dy / l * 30
+            if math.hypot(b["x"] - p["x"], b["y"] - p["y"]) < 70:
+                tx, ty = b["x"] + dx / l * 20, b["y"] + dy / l * 20
+        else:
+            tx = min(max(b["x"], self.W * 0.25), self.W * 0.75)
+            ty = self.H * (0.88 if p["t"] == 0 else 0.12)
+        mx, my = tx - p["x"], ty - p["y"]
+        l = math.hypot(mx, my)
+        if l > 8:
+            mx, my = mx / l, my / l
+        else:
+            mx = my = 0.0
+        return mx * 0.88, my * 0.88, 0.0, False
+
+    def sub(self, h):
+        W, H, R, BR = self.W, self.H, self.PR, self.BRD
+        for u, p in self.pl.items():
+            if p["ai"]:
+                mx, my, a, kick = self.ai_in(p)
+            else:
+                mx, my, a, kick = self.get_in(u)
+            tx, ty = mx * 360.0, my * 360.0
+            k = min(1.0, 14.0 * h)
+            p["vx"] += (tx - p["vx"]) * k
+            p["vy"] += (ty - p["vy"]) * k
+            nx, ny = p["x"] + p["vx"] * h, p["y"] + p["vy"] * h
+            lo, hi = (H / 2 + R, H - R) if p["t"] == 0 else (R, H / 2 - R)
+            p["x"], p["y"] = min(max(nx, R), W - R), min(max(ny, lo), hi)
+            p["a"] = 0.0
+        ps = list(self.pl.values())
+        for i in range(len(ps)):
+            for j in range(i + 1, len(ps)):
+                a, b = ps[i], ps[j]
+                dx, dy = b["x"] - a["x"], b["y"] - a["y"]
+                d = math.hypot(dx, dy)
+                if d < 2 * R:
+                    if d < 1e-6:
+                        dx, dy, d = 1.0, 0.0, 1.0
+                    k = (2 * R - d) / 2 / d
+                    a["x"] -= dx * k
+                    a["y"] -= dy * k
+                    b["x"] += dx * k
+                    b["y"] += dy * k
+        b = self.ball
+        b["x"] += b["vx"] * h
+        b["y"] += b["vy"] * h
+        f = math.exp(-0.32 * h)
+        b["vx"] *= f
+        b["vy"] *= f
+        sp = math.hypot(b["vx"], b["vy"])
+        if sp > 1000:
+            b["vx"], b["vy"] = b["vx"] / sp * 1000, b["vy"] / sp * 1000
+        for p in ps:
+            dx, dy = b["x"] - p["x"], b["y"] - p["y"]
+            d = math.hypot(dx, dy)
+            if d < R + BR:
+                if d < 1e-6:
+                    dx, dy, d = 0.0, -1.0 if p["t"] == 0 else 1.0, 1.0
+                nx, ny = dx / d, dy / d
+                b["x"], b["y"] = p["x"] + nx * (R + BR + 0.5), p["y"] + ny * (R + BR + 0.5)
+                vn = (b["vx"] - p["vx"]) * nx + (b["vy"] - p["vy"]) * ny
+                if vn < 0:
+                    b["vx"] -= 2.0 * vn * nx
+                    b["vy"] -= 2.0 * vn * ny
+                    b["vx"] += p["vx"] * 0.25
+                    b["vy"] += p["vy"] * 0.25
+                self.last = p["u"]
+        gx0, gx1 = W / 2 - self.GW / 2, W / 2 + self.GW / 2
+        if b["x"] < BR:
+            b["x"], b["vx"] = BR, abs(b["vx"]) * 0.95
+        elif b["x"] > W - BR:
+            b["x"], b["vx"] = W - BR, -abs(b["vx"]) * 0.95
+        if b["y"] < BR:
+            if gx0 + 6 < b["x"] < gx1 - 6:
+                if b["y"] < -BR:
+                    return self.goal(0)
+            else:
+                b["y"], b["vy"] = BR, abs(b["vy"]) * 0.95
+        elif b["y"] > H - BR:
+            if gx0 + 6 < b["x"] < gx1 - 6:
+                if b["y"] > H + BR:
+                    return self.goal(1)
+            else:
+                b["y"], b["vy"] = H - BR, -abs(b["vy"]) * 0.95
+
+
+class Hockey1Game(HockeyGame):
+    key, name, emoji = "hockey1", "Aero-xokkey 1 ga 1", "🏒"
+    desc = "Do'st bilan yakkama-yakka aero-xokkey: 2 daqiqa, ko'p gol urgan yutadi."
+    min = max = 2
+
+
+# ---------------------------------------------------------------- 💣 Bomba almashish (Bomberman)
+class BomberGame(RtGame):
+    key, name, emoji = "bomber", "Bomba almashish", "💣"
+    desc = "Labirintda bomba qo'yib raqiblarni portlating. Qutilarni buzing, kuchaytirgichlarni yig'ing — oxirgi tirik qolgan yutadi!"
+    min, max = 2, 4
+    kind = "bomber"
+    TICK = 0.05
+    C, R = 11, 13
+    LIMIT = 180.0
+
+    def setup(self):
+        rng = random.Random()
+        C, R = self.C, self.R
+        self.g = [[0] * C for _ in range(R)]          # 0 bo'sh, 1 devor, 2 quti
+        for y in range(R):
+            for x in range(C):
+                if x in (0, C - 1) or y in (0, R - 1) or (x % 2 == 0 and y % 2 == 0):
+                    self.g[y][x] = 1
+        corners = [(1, 1), (C - 2, 1), (1, R - 2), (C - 2, R - 2)]
+        safe = set()
+        for cx, cy in corners:
+            for dx, dy in ((0, 0), (1, 0), (0, 1), (-1, 0), (0, -1)):
+                safe.add((cx + dx, cy + dy))
+        for y in range(R):
+            for x in range(C):
+                if self.g[y][x] == 0 and (x, y) not in safe and rng.random() < 0.62:
+                    self.g[y][x] = 2
+        us = [u for u in self.room.players if u > 0]
+        rng.shuffle(us)
+        self.pl = {}
+        for i, u in enumerate(us):
+            cx, cy = corners[i]
+            self.pl[u] = {"u": u, "n": self.room.players[u].name, "x": cx, "y": cy, "alive": True, "cd": 0.0, "nb": 1, "rg": 2, "sp": 0.2, "dir": 0, "place": 0}
+        self.bombs = []        # {x,y,t,o,rg,pass:set}
+        self.flames = {}       # (x,y) -> ttl
+        self.pu = {}           # (x,y) -> kind
+        self.alive_n = len(us)
+        self.rng = rng
+
+    def map_msg(self, uid):
+        return {"C": self.C, "R": self.R, "names": {u: p["n"] for u, p in self.pl.items()}}
+
+    def solid(self, x, y, u=None):
+        if self.g[y][x] != 0:
+            return True
+        for b in self.bombs:
+            if b["x"] == x and b["y"] == y and (u is None or u not in b["pass"]):
+                return True
+        return False
+
+    def step(self, dt):
+        if self.tm < 0:
+            return
+        for p in self.pl.values():
+            if not p["alive"]:
+                continue
+            p["cd"] = max(0.0, p["cd"] - dt)
+            mx, my, a, f = self.get_in(p["u"])
+            for b in self.bombs:
+                if p["u"] in b["pass"] and (b["x"], b["y"]) != (p["x"], p["y"]):
+                    b["pass"].discard(p["u"])
+            if f and sum(1 for b in self.bombs if b["o"] == p["u"]) < p["nb"] and not any(b["x"] == p["x"] and b["y"] == p["y"] for b in self.bombs):
+                self.bombs.append({"x": p["x"], "y": p["y"], "t": 2.3, "o": p["u"], "rg": p["rg"], "pass": {p["u"]}})
+            if p["cd"] <= 0 and (abs(mx) > 0.35 or abs(my) > 0.35):
+                if abs(mx) >= abs(my):
+                    dx, dy = (1 if mx > 0 else -1), 0
+                else:
+                    dx, dy = 0, (1 if my > 0 else -1)
+                nx, ny = p["x"] + dx, p["y"] + dy
+                if not self.solid(nx, ny, p["u"]):
+                    p["x"], p["y"], p["cd"], p["dir"] = nx, ny, p["sp"], (dx, dy)
+                    k = self.pu.pop((nx, ny), None)
+                    if k == "r":
+                        p["rg"] = min(8, p["rg"] + 1)
+                    elif k == "b":
+                        p["nb"] = min(6, p["nb"] + 1)
+                    elif k == "s":
+                        p["sp"] = max(0.12, p["sp"] - 0.025)
+        for b in self.bombs:
+            b["t"] -= dt
+        # portlash zanjiri
+        again = True
+        while again:
+            again = False
+            for b in list(self.bombs):
+                if b["t"] <= 0 and b in self.bombs:
+                    self.explode(b)
+                    again = True
+        for k in list(self.flames):
+            self.flames[k] -= dt
+            if self.flames[k] <= 0:
+                del self.flames[k]
+        dying = [p for p in self.pl.values() if p["alive"] and (p["x"], p["y"]) in self.flames]
+        for p in dying:
+            p["alive"] = False
+            p["place"] = self.alive_n
+        self.alive_n -= len(dying)
+        self.check_end()
+
+    def explode(self, b):
+        if b in self.bombs:
+            self.bombs.remove(b)
+        cells = [(b["x"], b["y"])]
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            for i in range(1, b["rg"] + 1):
+                x, y = b["x"] + dx * i, b["y"] + dy * i
+                if self.g[y][x] == 1:
+                    break
+                cells.append((x, y))
+                if self.g[y][x] == 2:
+                    self.g[y][x] = 0
+                    if self.rng.random() < 0.3:
+                        self.pu[(x, y)] = self.rng.choice("rrbbs")
+                    break
+        for c in cells:
+            self.flames[c] = 0.45
+            for o in self.bombs:
+                if (o["x"], o["y"]) == c:
+                    o["t"] = 0.0
+
+    def check_end(self):
+        if self.over:
+            return
+        alive = [p for p in self.pl.values() if p["alive"]]
+        humans_in = sum(1 for u in self.pl if u in self.room.players)
+        if len(alive) >= 2 and self.tm < self.LIMIT and humans_in >= 2:
+            return
+        if len(alive) == 1:
+            win = [alive[0]["u"]]
+            alive[0]["place"] = 1
+        else:
+            win = []
+        draw = not win
+        res = [[p["u"], p["n"], p["place"] or (1 if p["u"] in win else 2), 0, 0] for p in sorted(self.pl.values(), key=lambda q: q["place"] or 99)]
+        self.finish(win, res, draw)
+
+    def snap(self, uid):
+        return {"k": self.tick, "tm": round(self.tm, 1),
+                "g": "".join("".join(str(c) for c in row) for row in self.g),
+                "ps": [[u, p["x"], p["y"], 1 if p["alive"] else 0, p["nb"], p["rg"]] for u, p in self.pl.items()],
+                "bm": [[b["x"], b["y"], round(b["t"], 2)] for b in self.bombs],
+                "fl": [[x, y] for (x, y) in self.flames], "pu": [[x, y, k] for (x, y), k in self.pu.items()], "lf": int(max(0, self.LIMIT - self.tm))}
+
+    def on_leave(self, uid):
+        p = self.pl.get(uid)
+        if p and p["alive"] and not self.over:
+            p["alive"] = False
+            p["place"] = self.alive_n
+            self.alive_n -= 1
+            self.check_end()
+
+
+# ---------------------------------------------------------------- 🧠 Xotira poygasi (Simon)
+class SimonGame(HubGame):
+    key, name, emoji = "simon", "Xotira poygasi", "🧠"
+    desc = "Rangli tugmalar ketma-ket yonadi — xuddi shu tartibda takrorlang. Ketma-ketlik uzayib boradi, birinchi xato qilgan chiqib ketadi!"
+    min, max = 2, 10
+    STEP, MAXLEN = 0.75, 30
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.out = []
+        self.seq = []
+        self.rd_out = []
+        self.done = set()
+        self.pos = {}
+        self.phase = "show"
+        self.t0 = hub_now()
+        self.deadline = 0
+        self.next_round()
+
+    def alive(self):
+        return [u for u in self.p if u not in self.out]
+
+    def next_round(self):
+        self.seq.append(random.randrange(4))
+        self.rd_out = []
+        self.done = set()
+        self.pos = {u: 0 for u in self.alive()}
+        self.phase = "show"
+        self.t0 = hub_now() + 1.0
+        show = 1.0 + len(self.seq) * self.STEP + 0.4
+        self.deadline = 0
+        self.after("t", show, self.begin_input)
+
+    def begin_input(self):
+        self.phase = "input"
+        lim = len(self.seq) * 2 + 8
+        self.deadline = hub_ms(lim)
+        self.after("t", lim, self.timeout)
+
+    def timeout(self):
+        if self.phase != "input":
+            return
+        for u in self.alive():
+            if u not in self.done:
+                self.fail(u)
+        self.resolve()
+
+    def fail(self, u):
+        if u in self.out:
+            return
+        self.out.append(u)
+        self.rd_out.append(u)
+
+    def resolve(self):
+        if self.phase != "input":
+            return
+        if any(u not in self.done for u in self.alive()):
+            return
+        self.cancel("t")
+        al = self.alive()
+        if not al:
+            return self.finish(list(self.rd_out))
+        if len(al) <= 1 or len(self.seq) >= self.MAXLEN:
+            return self.finish(al)
+        self.phase = "gap"
+        self.deadline = 0
+        self.after("t", 1.6, self.next_round)
+
+    def finish(self, winners):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        self.winners = winners
+        self.room.win(winners)
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if m.get("a") != "tap" or self.phase != "input" or uid not in self.pos or uid in self.out or uid in self.done:
+            return
+        try:
+            c = int(m.get("c"))
+        except (TypeError, ValueError):
+            return
+        if not 0 <= c < 4:
+            return
+        i = self.pos[uid]
+        if self.seq[i] == c:
+            self.pos[uid] = i + 1
+            if self.pos[uid] >= len(self.seq):
+                self.done.add(uid)
+        else:
+            self.fail(uid)
+        self.resolve()
+
+    def on_leave(self, uid):
+        if uid in self.p and uid not in self.out and self.phase != "over":
+            self.out.append(uid)
+            if self.phase == "input":
+                self.rd_out.append(uid)
+            if len(self.alive()) <= 1 and self.phase != "gap":
+                if self.phase == "input":
+                    self.resolve()
+                else:
+                    self.finish(self.alive())
+            elif self.phase == "input":
+                self.resolve()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "out": self.out, "n": len(self.seq), "deadline": self.deadline,
+             "done": sorted(self.done), "step": self.STEP, "t0": self.t0, "pos": self.pos.get(uid, 0)}
+        if self.phase == "show":
+            v["seq"] = self.seq
+        if self.phase == "over":
+            v["win"] = getattr(self, "winners", [])
+        return v
+
+
+# ---------------------------------------------------------------- 🕵️ Rasm bo'yicha top
+HUB_REV = [("🐘", "Fil"), ("🦁", "Sher"), ("🐯", "Yo'lbars"), ("🐻", "Ayiq"), ("🐼", "Panda"), ("🐒", "Maymun"),
+           ("🦒", "Jirafa"), ("🐪", "Tuya"), ("🐎", "Ot"), ("🐄", "Sigir"), ("🐑", "Qo'y"), ("🐐", "Echki"),
+           ("🐓", "Xo'roz"), ("🦆", "O'rdak"), ("🦅", "Burgut"), ("🦉", "Boyo'g'li"), ("🐢", "Toshbaqa"), ("🐍", "Ilon"),
+           ("🐊", "Timsoh"), ("🐬", "Delfin"), ("🐙", "Sakkizoyoq"), ("🦀", "Qisqichbaqa"), ("🐝", "Asalari"), ("🦋", "Kapalak"),
+           ("🍎", "Olma"), ("🍌", "Banan"), ("🍇", "Uzum"), ("🍉", "Tarvuz"), ("🍓", "Qulupnay"), ("🍋", "Limon"),
+           ("🥕", "Sabzi"), ("🌽", "Makkajo'xori"), ("🍅", "Pomidor"), ("🍕", "Pitsa"), ("🍔", "Burger"), ("🍩", "Pishiriq"),
+           ("🚗", "Mashina"), ("🚌", "Avtobus"), ("✈️", "Samolyot"), ("🚀", "Raketa"), ("🚲", "Velosiped"), ("🚂", "Poyezd"),
+           ("⚽", "Futbol to'pi"), ("🏀", "Basketbol"), ("🎸", "Gitara"), ("🥁", "Baraban"), ("📱", "Telefon"), ("💻", "Noutbuk"),
+           ("⏰", "Soat"), ("🔑", "Kalit"), ("📚", "Kitoblar"), ("✏️", "Qalam"), ("🏠", "Uy"), ("🌳", "Daraxt"),
+           ("🌻", "Kungaboqar"), ("🌙", "Oy"), ("⭐", "Yulduz"), ("☂️", "Soyabon"), ("👑", "Toj"), ("🎂", "Tort")]
+
+
+class RevealGame(HubGame):
+    key, name, emoji = "reveal", "Rasm bo'yicha top", "🖼️"
+    desc = "Bitta o'yinchi yashirin rasmni asta-asta ochadi, qolganlar nima ekanini topadi. Kam ochilganda topsangiz — ko'p ball!"
+    min, max = 2, 8
+    TQ, TS, AUTO, TILES, MANUAL = 60.0, 4.0, 6.0, 16, 12
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.sc = {u: 0 for u in self.p}
+        self.of = min(len(self.p), 6)
+        self.round = 0
+        self.items = random.sample(range(len(HUB_REV)), self.of)
+        self.next_round()
+
+    def next_round(self):
+        self.round += 1
+        if self.round > self.of or len(self.p) < 2:
+            return self.finish()
+        self.idx = self.items[self.round - 1]
+        self.opener = self.p[(self.round - 1) % len(self.p)]
+        others = [i for i in range(len(HUB_REV)) if i != self.idx]
+        opts = random.sample(others, 3) + [self.idx]
+        random.shuffle(opts)
+        self.opts = opts
+        self.rev = set()
+        self.solved = {}
+        self.locked = set()
+        self.gain = {}
+        self.phase = "play"
+        self.deadline = hub_ms(self.TQ)
+        self.after("t", self.TQ, self.end_round)
+        self.after("a", self.AUTO, self.auto)
+
+    def auto(self):
+        if self.phase != "play":
+            return
+        hid = [i for i in range(self.TILES) if i not in self.rev]
+        if hid:
+            self.rev.add(random.choice(hid))
+        if len(self.rev) < self.TILES:
+            self.after("a", self.AUTO, self.auto)
+
+    def guessers(self):
+        return [u for u in self.p if u != self.opener]
+
+    def check_end(self):
+        if all(u in self.solved or u in self.locked for u in self.guessers()):
+            self.end_round()
+
+    def end_round(self):
+        if self.phase != "play":
+            return
+        self.cancel("t")
+        self.cancel("a")
+        self.phase = "show"
+        self.deadline = hub_ms(self.TS)
+        self.after("t", self.TS, self.next_round)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        best = max(self.sc.values()) if self.sc else 0
+        self.room.win([u for u in self.p if self.sc[u] == best and best > 0])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        a = m.get("a")
+        if self.phase != "play":
+            return
+        if a == "open" and uid == self.opener:
+            try:
+                k = int(m.get("k"))
+            except (TypeError, ValueError):
+                return
+            if 0 <= k < self.TILES and k not in self.rev and len(self.rev) < self.MANUAL:
+                self.rev.add(k)
+                self.after("a", self.AUTO, self.auto)
+        elif a == "guess" and uid in self.guessers() and uid not in self.solved and uid not in self.locked:
+            try:
+                k = int(m.get("k"))
+            except (TypeError, ValueError):
+                return
+            if not 0 <= k < 4:
+                return
+            if self.opts[k] == self.idx:
+                g = 20 + 6 * (self.TILES - len(self.rev))
+                self.sc[uid] += g
+                self.sc[self.opener] += 30
+                self.solved[uid] = g
+                self.gain[uid] = g
+                self.gain[self.opener] = self.gain.get(self.opener, 0) + 30
+            else:
+                self.locked.add(uid)
+            self.check_end()
+
+    def on_leave(self, uid):
+        if uid not in self.p or self.phase == "over":
+            return
+        was_opener = uid == self.opener
+        self.p.remove(uid)
+        if len(self.p) < 2:
+            return self.finish()
+        if self.phase == "play":
+            if was_opener:
+                self.end_round()
+            else:
+                self.check_end()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "sc": self.sc, "round": self.round, "of": self.of,
+             "opener": getattr(self, "opener", None), "deadline": getattr(self, "deadline", 0)}
+        if self.phase in ("play", "show"):
+            e, nm = HUB_REV[self.idx]
+            show = self.phase == "show" or uid == self.opener or len(self.rev) >= 3
+            v.update({"rev": sorted(self.rev), "tiles": self.TILES, "manual": self.MANUAL,
+                      "pic": e if show else None, "opts": [HUB_REV[i][1] for i in self.opts],
+                      "solved": sorted(self.solved), "locked": sorted(self.locked)})
+            if uid == self.opener:
+                v["ans"] = self.opts.index(self.idx)
+            if self.phase == "show":
+                v.update({"name": nm, "ans": self.opts.index(self.idx), "gain": self.gain})
+        return v
+
+
+# ---------------------------------------------------------------- 🔤 Krossvord-poyga
+HUB_CROSS = [
+    ("TOSHKENT", "O'zbekiston poytaxti"), ("SAMARQAND", "Registon joylashgan shahar"), ("BUXORO", "Ark va Minorai Kalon shahri"),
+    ("XIVA", "Ichan-Qal'a shahri"), ("QARSHI", "Qashqadaryo viloyati markazi"), ("NAVOIY", "Buyuk shoir nomi bilan atalgan shahar"),
+    ("ANDIJON", "Farg'ona vodiysidagi shahar, Bobur vatani"), ("NAMANGAN", "Vodiydagi gul va olma shahri"), ("JIZZAX", "Sirdaryo yonidagi viloyat markazi"),
+    ("TERMIZ", "Eng janubdagi shahar"), ("NUKUS", "Qoraqalpog'iston poytaxti"), ("URGANCH", "Xorazm viloyati markazi"),
+    ("GULISTON", "Sirdaryo viloyati markazi"), ("CHIRCHIQ", "Toshkent viloyatidagi sanoat shahri"), ("OLMA", "Mevaning shohi, qizil yoki yashil"),
+    ("NON", "Dasturxonning muqaddas ne'mati"), ("SUV", "Hayot manbai"), ("KITOB", "Sahifalari bor, bilim beradi"),
+    ("QALAM", "Yozish uchun asbob"), ("MAKTAB", "O'quvchilar o'qiydigan joy"), ("DARAXT", "Ildizi, shoxlari va yaprog'i bor"),
+    ("DARYO", "Amudaryo yoki Sirdaryo"), ("BULUT", "Osmonda suzuvchi yomg'ir manbai"), ("QUYOSH", "Kunduzi osmonda nur sochadi"),
+    ("YULDUZ", "Kechasi osmonda chaqnaydi"), ("SHER", "Hayvonlar podshohi"), ("PAXTA", "Oq oltin"),
+    ("UZUM", "Shirin kishmish shu mevadan"), ("ANOR", "Donalari yoqut kabi mevasi"), ("QOVUN", "Yozning shirin sariq mevasi"),
+    ("TARVUZ", "Ichi qizil, po'sti yashil katta meva"), ("PALOV", "Milliy taom, guruch va sabzidan"), ("SOMSA", "Tandirda pishadigan xamir taom"),
+    ("LAGMON", "Cho'zma xamirli sho'rva"), ("MANTI", "Bug'da pishadigan go'shtli xamir taom"), ("CHOY", "Piyolada ichiladigan issiq ichimlik"),
+    ("DUTOR", "Ikki torli milliy cholg'u"), ("DOIRA", "Urma milliy cholg'u asbobi"), ("NAVRUZ", "Bahor bayrami"),
+    ("TELEFON", "Qo'ng'iroq qilish uchun qurilma"), ("SAMOLYOT", "Osmonda uchadigan transport"), ("POYEZD", "Relsda yuradigan transport"),
+    ("FUTBOL", "Eng ommabop jamoaviy o'yin"), ("SHAXMAT", "Shoh va farzin o'yini"), ("QOZON", "Palov pishiriladigan idish"),
+    ("TANDIR", "Non yopiladigan o'choq"), ("KAPALAK", "Qanotlari rangli hasharot"), ("ASALARI", "Asal beradigan hasharot"),
+    ("BAHOR", "Yilning birinchi fasli"), ("QISH", "Qor yog'adigan fasl"), ("OTA", "Oilaning otasi"),
+    ("SHAHAR", "Katta aholi punkti"), ("TOG", "Cho'qqilari bor baland joy"), ("KOMPYUTER", "Ekran va klaviaturali qurilma"),
+]
+
+
+def hub_cross_gen(words, size=15, want=9):
+    pool = list(words)
+    random.shuffle(pool)
+    grid = {}
+    placed = []
+
+    def can(w, r, c, d):
+        dr, dc = (0, 1) if d == "a" else (1, 0)
+        if (r - dr, c - dc) in grid or (r + dr * len(w), c + dc * len(w)) in grid:
+            return False
+        cross = 0
+        for i, ch in enumerate(w):
+            rr, cc = r + dr * i, c + dc * i
+            if not (0 <= rr < size and 0 <= cc < size):
+                return False
+            g = grid.get((rr, cc))
+            if g is not None:
+                if g != ch:
+                    return False
+                cross += 1
+            else:
+                # qo'shni katakchalar (perpendikulyar) bo'sh bo'lishi kerak
+                if d == "a" and ((rr - 1, cc) in grid or (rr + 1, cc) in grid):
+                    return False
+                if d == "d" and ((rr, cc - 1) in grid or (rr, cc + 1) in grid):
+                    return False
+        return cross > 0
+
+    def put(w, clue, r, c, d):
+        dr, dc = (0, 1) if d == "a" else (1, 0)
+        for i, ch in enumerate(w):
+            grid[(r + dr * i, c + dc * i)] = ch
+        placed.append({"w": w, "clue": clue, "r": r, "c": c, "d": d})
+
+    w0, c0 = pool.pop()
+    put(w0, c0, size // 2, max(0, (size - len(w0)) // 2), "a")
+    for _ in range(2):
+        for w, clue in list(pool):
+            if len(placed) >= want:
+                break
+            opts = []
+            for pw in placed:
+                nd = "d" if pw["d"] == "a" else "a"
+                for i, ch in enumerate(w):
+                    for j, ch2 in enumerate(pw["w"]):
+                        if ch == ch2:
+                            if pw["d"] == "a":
+                                r, c = pw["r"] - i, pw["c"] + j
+                            else:
+                                r, c = pw["r"] + j, pw["c"] - i
+                            if can(w, r, c, nd):
+                                opts.append((r, c, nd))
+            if opts:
+                put(w, clue, *random.choice(opts))
+                pool.remove((w, clue))
+    return placed
+
+
+class CrosswordGame(HubGame):
+    key, name, emoji = "crossword", "Krossvord-poyga", "🔤"
+    desc = "Hamma bir xil o'zbekcha krossvordni yechadi. So'zni birinchi topgan ball oladi — oxirida eng ko'p ball to'plagan yutadi!"
+    min, max = 2, 6
+    TL = 300.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.sc = {u: 0 for u in self.p}
+        best = []
+        for _ in range(60):
+            pl = hub_cross_gen(HUB_CROSS)
+            if len(pl) > len(best):
+                best = pl
+            if len(best) >= 9:
+                break
+        rs = min(w["r"] for w in best)
+        cs = min(w["c"] for w in best)
+        for w in best:
+            w["r"] -= rs
+            w["c"] -= cs
+        starts = sorted({(w["r"], w["c"]) for w in best})
+        num = {s: i + 1 for i, s in enumerate(starts)}
+        for w in best:
+            w["n"] = num[(w["r"], w["c"])]
+            w["len"] = len(w["w"])
+        # bir xil boshlanish katagi (a va d) uchun raqam umumiy — id sifatida alohida indeks ishlatamiz
+        for i, w in enumerate(best):
+            w["id"] = i
+        self.words = best
+        self.H = max(w["r"] + (w["len"] if w["d"] == "d" else 1) for w in best)
+        self.W = max(w["c"] + (w["len"] if w["d"] == "a" else 1) for w in best)
+        self.by = {}
+        self.phase = "play"
+        self.deadline = hub_ms(self.TL)
+        self.after("t", self.TL, self.finish)
+
+    @staticmethod
+    def norm(s):
+        s = str(s or "").upper()
+        for a in ("'", "’", "ʻ", "ʼ", "`", " "):
+            s = s.replace(a, "")
+        return s.replace("Ў", "O").replace("Ғ", "G")
+
+    def finish(self):
+        if self.phase == "over":
+            return
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        best = max(self.sc.values()) if self.sc else 0
+        self.room.win([u for u in self.p if self.sc[u] == best and best > 0])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if m.get("a") != "ans" or self.phase != "play" or uid not in self.sc:
+            return
+        x = self.norm(m.get("x"))
+        if not x:
+            return
+        w = None
+        if m.get("id") is not None:
+            try:
+                w = self.words[int(m.get("id"))]
+            except (TypeError, ValueError, IndexError):
+                w = None
+            if w and (w["id"] in self.by or w["w"] != x):
+                return
+        else:
+            for ww in self.words:
+                if ww["id"] not in self.by and ww["w"] == x:
+                    w = ww
+                    break
+        if not w or w["w"] != x:
+            return
+        self.by[w["id"]] = uid
+        self.sc[uid] += w["len"] * 10
+        if len(self.by) >= len(self.words):
+            self.finish()
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            if len([u for u in self.p if u != uid]) < 1:
+                self.finish()
+
+    def view(self, uid):
+        L = {}
+        for w in self.words:
+            if w["id"] in self.by:
+                for i, ch in enumerate(w["w"]):
+                    r, c = (w["r"], w["c"] + i) if w["d"] == "a" else (w["r"] + i, w["c"])
+                    L["%d,%d" % (r, c)] = ch
+        cells = ["%d,%d" % ((w["r"] + (i if w["d"] == "d" else 0)), (w["c"] + (i if w["d"] == "a" else 0))) for w in self.words for i in range(w["len"])]
+        return {"phase": self.phase, "p": self.p, "sc": self.sc, "deadline": self.deadline, "H": self.H, "W": self.W,
+                "words": [{"id": w["id"], "n": w["n"], "r": w["r"], "c": w["c"], "d": w["d"], "len": w["len"], "clue": w["clue"],
+                           "by": self.by.get(w["id"]), **({"w": w["w"]} if self.phase == "over" else {})} for w in self.words],
+                "L": L, "cells": sorted(set(cells)), "left": len(self.words) - len(self.by)}
+
+
+# ---------------------------------------------------------------- 🃏 Poker (Texas Hold'em)
+HUB_POKER_HANDS = ["Eng baland karta", "Juftlik", "Ikki juftlik", "Uchlik", "Strit", "Flesh", "Full-xaus", "Kare", "Strit-flesh"]
+
+
+def hub_poker_eval5(cs):
+    rs = sorted((c % 13 + 2 for c in cs), reverse=True)
+    flush = len({c // 13 for c in cs}) == 1
+    uniq = sorted(set(rs), reverse=True)
+    sh = 0
+    if len(uniq) == 5:
+        if uniq[0] - uniq[4] == 4:
+            sh = uniq[0]
+        elif uniq == [14, 5, 4, 3, 2]:
+            sh = 5
+    cnt = {}
+    for r in rs:
+        cnt[r] = cnt.get(r, 0) + 1
+    gr = sorted(cnt.items(), key=lambda x: (x[1], x[0]), reverse=True)
+    shape = [g[1] for g in gr]
+    order = [g[0] for g in gr]
+    if sh and flush:
+        return (8, sh)
+    if shape == [4, 1]:
+        return (7, *order)
+    if shape == [3, 2]:
+        return (6, *order)
+    if flush:
+        return (5, *rs)
+    if sh:
+        return (4, sh)
+    if shape == [3, 1, 1]:
+        return (3, *order)
+    if shape == [2, 2, 1]:
+        return (2, *order)
+    if shape == [2, 1, 1, 1]:
+        return (1, *order)
+    return (0, *rs)
+
+
+def hub_poker_best(cards):
+    import itertools
+    return max(hub_poker_eval5(c) for c in itertools.combinations(cards, 5))
+
+
+class PokerGame(HubGame):
+    key, name, emoji = "poker", "Poker", "🃏"
+    desc = "Texas Hold'em: har kimga 1000 chip. Kartalarni qo'lga oling, stavka qiling, blef qiling — chiplar hammasi sizniki bo'lsin!"
+    min, max = 2, 6
+    START, SB, BB, MAXH, TT, TS = 1000, 10, 20, 12, 30.0, 6.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.chips = {u: self.START for u in self.p}
+        self.gone = set()
+        self.hand = 0
+        self.dealer = -1
+        self.phase = "show"
+        self.res = None
+        self.new_hand()
+
+    def seated(self):
+        return [u for u in self.p if self.chips[u] > 0 and u not in self.gone]
+
+    def new_hand(self):
+        act = self.seated()
+        if len(act) < 2 or self.hand >= self.MAXH:
+            return self.finish()
+        self.hand += 1
+        self.res = None
+        self.act_p = act
+        n = len(act)
+        # dealer: oldingi dilerdan keyingi o'yinchi
+        order = [u for u in self.p]
+        di = self.dealer
+        for _ in range(len(order)):
+            di = (di + 1) % len(order)
+            if order[di] in act:
+                break
+        self.dealer = di
+        d = order[di]
+        ai = act.index(d)
+        deck = list(range(52))
+        random.shuffle(deck)
+        self.deck = deck
+        self.hole = {u: [deck.pop(), deck.pop()] for u in act}
+        self.board = []
+        self.bet = {u: 0 for u in act}
+        self.contrib = {u: 0 for u in act}
+        self.folded = set()
+        self.allin = set()
+        self.acted = set()
+        self.street = 0
+        self.minraise = self.BB
+        self.reveal = {}
+        if n == 2:
+            sb, bb = act[ai], act[(ai + 1) % 2]
+        else:
+            sb, bb = act[(ai + 1) % n], act[(ai + 2) % n]
+        self.sb, self.bb = sb, bb
+        self.put(sb, self.SB)
+        self.put(bb, self.BB)
+        self.cur = max(self.bet.values())
+        first = act[(act.index(bb) + 1) % n] if n > 2 else sb
+        self.phase = "bet"
+        self.turn = None
+        self.go(first)
+
+    def put(self, u, amt):
+        amt = min(amt, self.chips[u])
+        self.chips[u] -= amt
+        self.bet[u] += amt
+        self.contrib[u] += amt
+        if self.chips[u] == 0:
+            self.allin.add(u)
+        return amt
+
+    def can_act(self):
+        return [u for u in self.act_p if u not in self.folded and u not in self.allin]
+
+    def go(self, start):
+        """start dan boshlab, harakat qila oladigan keyingi o'yinchiga navbat."""
+        act = self.act_p
+        i = act.index(start) if start in act else 0
+        for k in range(len(act)):
+            u = act[(i + k) % len(act)]
+            if u not in self.folded and u not in self.allin:
+                self.turn = u
+                self.deadline = hub_ms(self.TT)
+                self.after("t", self.TT, self.auto)
+                return
+        self.turn = None
+
+    def auto(self):
+        u = self.turn
+        if u is None or self.phase != "bet":
+            return
+        self.do(u, "call" if self.cur - self.bet[u] <= 0 else "fold", 0)
+
+    def nxt(self, u):
+        act = self.act_p
+        return act[(act.index(u) + 1) % len(act)]
+
+    def round_done(self):
+        ca = self.can_act()
+        return all(u in self.acted and self.bet[u] == self.cur for u in ca)
+
+    def do(self, u, t, x):
+        if self.phase != "bet" or u != self.turn:
+            return
+        self.cancel("t")
+        to_call = self.cur - self.bet[u]
+        if t == "fold" and to_call > 0:
+            self.folded.add(u)
+        elif t == "fold":
+            pass  # tekin check
+        elif t == "call":
+            self.put(u, to_call)
+        elif t in ("raise", "allin"):
+            if t == "allin":
+                tot = self.bet[u] + self.chips[u]
+            else:
+                tot = self.cur + max(self.minraise, int(x))
+            need = tot - self.bet[u]
+            if need >= self.chips[u]:
+                need = self.chips[u]
+                tot = self.bet[u] + need
+            if tot <= self.cur:
+                self.put(u, to_call)
+            else:
+                inc = tot - self.cur
+                self.put(u, need)
+                self.cur = tot
+                if inc >= self.minraise:
+                    self.minraise = inc
+                    self.acted = set()
+        self.acted.add(u)
+        live = [x for x in self.act_p if x not in self.folded]
+        if len(live) == 1:
+            return self.win_fold(live[0])
+        if self.round_done():
+            return self.next_street()
+        self.go(self.nxt(u))
+
+    def next_street(self):
+        self.acted = set()
+        self.bet = {u: 0 for u in self.act_p}
+        self.cur = 0
+        self.minraise = self.BB
+        self.street += 1
+        if self.street >= 4:
+            return self.showdown()
+        if len(self.can_act()) <= 1:
+            while len(self.board) < 5:
+                self.board.append(self.deck.pop())
+            self.street = 4
+            return self.showdown()
+        if self.street == 1:
+            self.board += [self.deck.pop() for _ in range(3)]
+        else:
+            self.board.append(self.deck.pop())
+        di = self.p[self.dealer]
+        self.go(self.nxt(di) if di in self.act_p else self.act_p[0])
+
+    def win_fold(self, u):
+        pot = sum(self.contrib.values())
+        self.chips[u] += pot
+        self.res = {"fold": True, "w": [{"u": u, "amt": pot, "h": None}]}
+        self.end_hand()
+
+    def showdown(self):
+        live = [u for u in self.act_p if u not in self.folded]
+        score = {u: hub_poker_best(self.hole[u] + self.board) for u in live}
+        lv = sorted({self.contrib[u] for u in self.act_p if self.contrib[u] > 0})
+        prev, carry = 0, 0
+        wins = {}
+        di = self.p[self.dealer]
+        for L in lv:
+            pot = sum(min(self.contrib[u], L) - min(self.contrib[u], prev) for u in self.act_p) + carry
+            elig = [u for u in live if self.contrib[u] >= L]
+            prev = L
+            if not elig:
+                carry = pot
+                continue
+            carry = 0
+            b = max(score[u] for u in elig)
+            ws = [u for u in elig if score[u] == b]
+            share, rem = divmod(pot, len(ws))
+            ws.sort(key=lambda u: (self.act_p.index(u) - self.act_p.index(di) - 1) % len(self.act_p) if di in self.act_p else 0)
+            for k, u in enumerate(ws):
+                wins[u] = wins.get(u, 0) + share + (1 if k < rem else 0)
+        for u, a in wins.items():
+            self.chips[u] += a
+        self.reveal = {u: self.hole[u] for u in live}
+        self.res = {"fold": False, "w": [{"u": u, "amt": a, "h": HUB_POKER_HANDS[score[u][0]]} for u, a in wins.items()],
+                    "hands": {u: HUB_POKER_HANDS[score[u][0]] for u in live}}
+        self.end_hand()
+
+    def end_hand(self):
+        self.turn = None
+        self.cancel("t")
+        self.phase = "show"
+        self.deadline = hub_ms(self.TS)
+        self.after("t", self.TS, self.new_hand)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        al = self.seated()
+        best = max(self.chips[u] for u in al) if al else 0
+        self.winners = [u for u in al if self.chips[u] == best]
+        self.room.win(self.winners)
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if m.get("a") != "bet":
+            return
+        t = m.get("b")
+        if t not in ("fold", "call", "raise", "allin"):
+            return
+        try:
+            x = int(m.get("x") or 0)
+        except (TypeError, ValueError):
+            x = 0
+        self.do(uid, t, x)
+
+    def on_leave(self, uid):
+        if uid not in self.p or self.phase == "over":
+            return
+        self.gone.add(uid)
+        if self.phase == "bet" and uid in getattr(self, "act_p", []) and uid not in self.folded:
+            if self.turn == uid:
+                self.cancel("t")
+                self.folded.add(uid)
+                live = [x for x in self.act_p if x not in self.folded]
+                if len(live) == 1:
+                    return self.win_fold(live[0])
+                if self.round_done():
+                    return self.next_street()
+                return self.go(self.nxt(uid))
+            self.folded.add(uid)
+            live = [x for x in self.act_p if x not in self.folded]
+            if len(live) == 1:
+                return self.win_fold(live[0])
+            if self.round_done():
+                return self.next_street()
+        if len(self.seated()) < 2 and self.phase == "show":
+            self.chips[uid] = 0
+            return self.finish()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "chips": self.chips, "hand": self.hand, "of": self.MAXH,
+             "deadline": getattr(self, "deadline", 0), "gone": sorted(self.gone)}
+        if self.phase == "over":
+            v["win"] = getattr(self, "winners", [])
+            return v
+        ap = getattr(self, "act_p", [])
+        di = self.p[self.dealer] if self.dealer >= 0 else None
+        v.update({"board": self.board, "pot": sum(self.contrib.values()), "bets": self.bet, "folded": sorted(self.folded),
+                  "allin": sorted(self.allin), "turn": self.turn, "dealer": di, "sb": self.sb, "bb": self.bb, "ap": ap,
+                  "street": self.street, "cur": self.cur, "minr": self.minraise})
+        if uid in self.hole:
+            v["mine"] = self.hole[uid]
+            v["tocall"] = max(0, self.cur - self.bet.get(uid, 0))
+        if self.phase == "show":
+            v["reveal"] = self.reveal
+            v["res"] = self.res
+        return v
+
+
+# ---------------------------------------------------------------- 🎲 Monopoliya (O'zbekiston shaharlari)
+HUB_MONO_T = [
+    ("START", "start", 0, ""), ("Nukus", "city", 60, "A"), ("Xazina", "card", 0, ""), ("Urganch", "city", 70, "A"),
+    ("Xiva", "city", 80, "A"), ("Soliq", "tax", 100, ""), ("Qamoq", "jail", 0, ""), ("Buxoro", "city", 100, "B"),
+    ("Navoiy", "city", 100, "B"), ("Xazina", "card", 0, ""), ("Qarshi", "city", 120, "C"), ("Termiz", "city", 120, "C"),
+    ("Dam olish", "free", 0, ""), ("Samarqand", "city", 140, "C"), ("Jizzax", "city", 150, "D"), ("Guliston", "city", 150, "D"),
+    ("Xazina", "card", 0, ""), ("Lux soliq", "tax", 75, ""), ("Qamoqqa!", "gojail", 0, ""), ("Chirchiq", "city", 180, "E"),
+    ("Toshkent", "city", 220, "E"), ("Andijon", "city", 200, "F"), ("Namangan", "city", 200, "F"), ("Farg'ona", "city", 200, "F"),
+]
+HUB_MONO_CARDS = [
+    ("Paxta hosili yaxshi bo'ldi: +100", "cash", 100), ("Yo'lda jarima to'ladingiz: -50", "cash", -50),
+    ("Tug'ilgan kun! Har bir o'yinchidan 20 dan oling", "each", 20), ("Do'stlarga tushlik berdingiz: har biriga 15 dan to'lang", "each", -15),
+    ("START ga boring (+200)", "goto", 0), ("Toshkentga sayohat: Toshkent katagiga o'ting", "goto", 20),
+    ("Samarqandga sayohat: Samarqand katagiga o'ting", "goto", 13), ("Qamoqqa tushing!", "jail", 0),
+    ("3 katak oldinga", "move", 3), ("3 katak orqaga", "move", -3), ("Lotereya yutuq: +150", "cash", 150),
+    ("Uyni ta'mirlash: -80", "cash", -80), ("Bonus: +60", "cash", 60), ("Ijara solig'i: -40", "cash", -40),
+]
+
+
+class MonopolyGame(HubGame):
+    key, name, emoji = "monopoly", "Monopoliya", "🎲"
+    desc = "O'zbekiston shaharlarini sotib oling, binolar quring va raqiblardan ijara yig'ing. Eng boy o'yinchi yutadi!"
+    min, max = 2, 4
+    CASH, ROUNDS, TT, N, MULT = 1500, 40, 45.0, 24, (1, 3, 6, 10)
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.cash = {u: self.CASH for u in self.p}
+        self.pos = {u: 0 for u in self.p}
+        self.own = {}      # tile -> [uid, level]
+        self.out = []
+        self.jail = {}
+        self.dc = 0
+        self.again = False
+        self.round = 1
+        self.ci = 0
+        self.dice = None
+        self.log = []
+        self.offer = None
+        self.phase = "roll"
+        self.deck = list(range(len(HUB_MONO_CARDS)))
+        random.shuffle(self.deck)
+        self.cur = self.p[0]
+        self.say("🎲 O'yin boshlandi!")
+        self.arm()
+
+    # ---- yordamchilar
+    def say(self, s):
+        self.log.append(s)
+        del self.log[:-8]
+
+    def nm(self, u):
+        return self.name_of(u)
+
+    def alive(self):
+        return [u for u in self.p if u not in self.out]
+
+    def arm(self):
+        self.deadline = hub_ms(self.TT)
+        self.after("t", self.TT, self.auto)
+
+    def auto(self):
+        if self.phase == "roll":
+            if self.cur in self.jail:
+                self.act(self.cur, {"a": "roll"})
+            else:
+                self.act(self.cur, {"a": "roll"})
+        elif self.phase == "buy":
+            self.act(self.cur, {"a": "skip"})
+        elif self.phase == "end":
+            self.act(self.cur, {"a": "end"})
+
+    def base(self, t):
+        return max(5, round(HUB_MONO_T[t][2] * 0.1))
+
+    def group_full(self, u, g):
+        ts = [i for i, x in enumerate(HUB_MONO_T) if x[3] == g]
+        return all(i in self.own and self.own[i][0] == u for i in ts)
+
+    def rent(self, t):
+        o, lv = self.own[t]
+        b = self.base(t)
+        if lv == 0:
+            return b * (2 if self.group_full(o, HUB_MONO_T[t][3]) else 1)
+        return b * self.MULT[lv]
+
+    def worth(self, u):
+        w = self.cash[u]
+        for t, (o, lv) in self.own.items():
+            if o == u:
+                w += HUB_MONO_T[t][2] + lv * (HUB_MONO_T[t][2] // 2)
+        return w
+
+    def sell_one(self, u):
+        mine = [t for t, (o, lv) in self.own.items() if o == u]
+        if not mine:
+            return False
+        t = min(mine, key=lambda t: (HUB_MONO_T[t][2], self.own[t][1]))
+        lv = self.own[t][1]
+        got = HUB_MONO_T[t][2] // 2 + lv * (HUB_MONO_T[t][2] // 4)
+        del self.own[t]
+        self.cash[u] += got
+        self.say("💸 %s %s ni bankka %d ga sotdi" % (self.nm(u), HUB_MONO_T[t][0], got))
+        return True
+
+    def pay(self, u, amt, to=None):
+        while self.cash[u] < amt and self.sell_one(u):
+            pass
+        if self.cash[u] >= amt:
+            self.cash[u] -= amt
+            if to is not None:
+                self.cash[to] += amt
+            return True
+        if to is not None:
+            self.cash[to] += self.cash[u]
+        self.cash[u] = 0
+        self.bankrupt(u)
+        return False
+
+    def bankrupt(self, u):
+        if u in self.out:
+            return
+        self.out.append(u)
+        for t in [t for t, (o, lv) in self.own.items() if o == u]:
+            del self.own[t]
+        self.say("💥 %s bankrot bo'ldi!" % self.nm(u))
+        if len(self.alive()) <= 1:
+            self.finish()
+
+    def finish(self):
+        if self.over:
+            return
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        al = self.alive()
+        if len(al) == 1:
+            self.winners = al
+        else:
+            b = max(self.worth(u) for u in al)
+            self.winners = [u for u in al if self.worth(u) == b]
+        self.room.win(self.winners)
+        self.room.after_game()
+
+    def next_turn(self):
+        if self.over:
+            return
+        al = self.alive()
+        if len(al) <= 1:
+            return self.finish()
+        self.again = False
+        self.dc = 0
+        self.offer = None
+        i = self.p.index(self.cur)
+        for k in range(1, len(self.p) + 1):
+            j = (i + k) % len(self.p)
+            if self.p[j] not in self.out:
+                if j <= i or (self.p[i] in self.out and j <= i):
+                    self.round += 1
+                self.cur = self.p[j]
+                break
+        if self.round > self.ROUNDS:
+            self.round = self.ROUNDS
+            return self.finish()
+        self.phase = "roll"
+        self.dice = None
+        self.arm()
+
+    def move_to(self, u, t, bonus=True):
+        old = self.pos[u]
+        if bonus and t < old:
+            self.cash[u] += 200
+            self.say("🏁 %s START dan o'tdi: +200" % self.nm(u))
+        self.pos[u] = t
+
+    def to_jail(self, u):
+        self.pos[u] = 6
+        self.jail[u] = 0
+        self.again = False
+        self.say("🚔 %s qamoqqa tushdi" % self.nm(u))
+
+    def land(self):
+        u = self.cur
+        t = self.pos[u]
+        name, kind, price, grp = HUB_MONO_T[t]
+        self.phase = "end"
+        if kind == "city":
+            if t not in self.own:
+                if self.cash[u] >= price:
+                    self.offer = t
+                    self.phase = "buy"
+                else:
+                    self.say("%s: %s (%d) — mablag' yetmaydi" % (self.nm(u), name, price))
+            elif self.own[t][0] != u:
+                r = self.rent(t)
+                o = self.own[t][0]
+                self.say("🏠 %s %s ga %d ijara to'ladi (%s)" % (self.nm(u), self.nm(o), r, name))
+                self.pay(u, r, o)
+        elif kind == "tax":
+            self.say("🧾 %s soliq to'ladi: -%d" % (self.nm(u), price))
+            self.pay(u, price)
+        elif kind == "card":
+            self.card(u)
+        elif kind == "gojail":
+            self.to_jail(u)
+        if self.over:
+            return
+        if u in self.out:
+            return self.next_turn()
+        self.arm()
+
+    def card(self, u):
+        if not self.deck:
+            self.deck = list(range(len(HUB_MONO_CARDS)))
+            random.shuffle(self.deck)
+        txt, k, x = HUB_MONO_CARDS[self.deck.pop()]
+        self.say("🎴 %s: %s" % (self.nm(u), txt))
+        if k == "cash":
+            if x >= 0:
+                self.cash[u] += x
+            else:
+                self.pay(u, -x)
+        elif k == "each":
+            for o in self.alive():
+                if o == u:
+                    continue
+                if x > 0:
+                    self.pay(o, x, u)
+                elif u not in self.out:
+                    self.pay(u, -x, o)
+        elif k == "goto":
+            self.move_to(u, x)
+            if x == 0:
+                self.cash[u] += 0
+        elif k == "jail":
+            self.to_jail(u)
+        elif k == "move":
+            self.move_to(u, (self.pos[u] + x) % self.N)
+            if u not in self.out and HUB_MONO_T[self.pos[u]][1] == "city" and self.pos[u] not in self.own and self.cash[u] >= HUB_MONO_T[self.pos[u]][2]:
+                self.offer = self.pos[u]
+                self.phase = "buy"
+
+    def act(self, uid, m):
+        a = m.get("a")
+        if self.phase == "over" or uid != self.cur:
+            return
+        if a == "roll" and self.phase == "roll":
+            self.cancel("t")
+            d1, d2 = random.randint(1, 6), random.randint(1, 6)
+            self.dice = [d1, d2]
+            dbl = d1 == d2
+            if uid in self.jail:
+                if dbl:
+                    del self.jail[uid]
+                    self.say("🎲 %s qo'sh tashladi va qamoqdan chiqdi" % self.nm(uid))
+                else:
+                    self.jail[uid] += 1
+                    if self.jail[uid] >= 3:
+                        del self.jail[uid]
+                        self.say("🔓 %s 50 to'lab qamoqdan chiqdi" % self.nm(uid))
+                        if not self.pay(uid, 50):
+                            return self.next_turn()
+                    else:
+                        self.say("🎲 %s: %d+%d — qamoqda qoldi" % (self.nm(uid), d1, d2))
+                        self.phase = "end"
+                        self.arm()
+                        return
+                dbl = False
+            else:
+                if dbl:
+                    self.dc += 1
+                    if self.dc >= 3:
+                        self.say("🎲 %s uch marta qo'sh tashladi!" % self.nm(uid))
+                        self.to_jail(uid)
+                        self.phase = "end"
+                        self.arm()
+                        return
+                else:
+                    self.dc = 0
+            self.again = dbl
+            self.move_to(uid, (self.pos[uid] + d1 + d2) % self.N, bonus=(self.pos[uid] + d1 + d2) >= self.N)
+            self.say("🎲 %s %d+%d tashladi → %s" % (self.nm(uid), d1, d2, HUB_MONO_T[self.pos[uid]][0]))
+            self.land()
+        elif a == "pay" and self.phase == "roll" and uid in self.jail:
+            self.del_jail_pay(uid)
+        elif a == "buy" and self.phase == "buy" and self.offer is not None:
+            t = self.offer
+            pr = HUB_MONO_T[t][2]
+            if self.cash[uid] >= pr:
+                self.cash[uid] -= pr
+                self.own[t] = [uid, 0]
+                self.say("🏙 %s %s ni %d ga sotib oldi" % (self.nm(uid), HUB_MONO_T[t][0], pr))
+            self.offer = None
+            self.phase = "end"
+            self.arm()
+        elif a == "skip" and self.phase == "buy":
+            self.offer = None
+            self.phase = "end"
+            self.arm()
+        elif a == "up" and self.phase == "end":
+            try:
+                t = int(m.get("i"))
+            except (TypeError, ValueError):
+                return
+            if t in self.own and self.own[t][0] == uid and self.own[t][1] < 3 and self.group_full(uid, HUB_MONO_T[t][3]):
+                lv = self.own[t][1]
+                if min(x[1] for tt, x in self.own.items() if HUB_MONO_T[tt][3] == HUB_MONO_T[t][3]) < lv:
+                    return
+                c = HUB_MONO_T[t][2] // 2
+                if self.cash[uid] >= c:
+                    self.cash[uid] -= c
+                    self.own[t][1] += 1
+                    self.say("🏗 %s %s ni yaxshiladi (daraja %d)" % (self.nm(uid), HUB_MONO_T[t][0], lv + 1))
+        elif a == "end" and self.phase == "end":
+            self.cancel("t")
+            if self.again and uid in self.alive() and uid not in self.jail:
+                self.again = False
+                self.phase = "roll"
+                self.dice = None
+                self.arm()
+            else:
+                self.next_turn()
+
+    def del_jail_pay(self, uid):
+        if self.cash[uid] >= 50:
+            self.cash[uid] -= 50
+            del self.jail[uid]
+            self.say("🔓 %s 50 to'lab qamoqdan chiqdi" % self.nm(uid))
+
+    def on_leave(self, uid):
+        if uid in self.p and uid not in self.out and self.phase != "over":
+            was = uid == self.cur
+            self.cash[uid] = 0
+            self.bankrupt(uid)
+            if was and not self.over:
+                self.cancel("t")
+                self.next_turn()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "cash": self.cash, "pos": self.pos, "own": {str(t): x for t, x in self.own.items()},
+             "cur": self.cur, "out": self.out, "dice": self.dice, "jail": sorted(self.jail), "log": self.log[-6:],
+             "round": self.round, "of": self.ROUNDS, "offer": self.offer, "deadline": getattr(self, "deadline", 0),
+             "t": [[x[0], x[1], x[2], x[3]] for x in HUB_MONO_T], "again": self.again,
+             "worth": {u: self.worth(u) for u in self.p if u not in self.out}}
+        if self.phase == "over":
+            v["win"] = getattr(self, "winners", [])
+        return v
+
+
+# ---------------------------------------------------------------- 🎭 Josus-aldamchi
+HUB_IMP_ROOMS = ["Kafe", "Reaktor", "Elektr", "Laboratoriya", "Dvigatel", "Ombor"]
+HUB_IMP_Q = [
+    ("Kabelni ulang: 7 + 5 = ?", "12", ["10", "11", "13"]), ("Kodni kiriting: 9 × 3 = ?", "27", ["24", "26", "30"]),
+    ("Kuchlanishni sozlang: 50 − 18 = ?", "32", ["28", "34", "38"]), ("Nasosni yoqing: 6 × 7 = ?", "42", ["36", "48", "40"]),
+    ("Filtrni almashtiring: 81 ÷ 9 = ?", "9", ["8", "7", "11"]), ("Sensorni tekshiring: 15 + 27 = ?", "42", ["32", "41", "44"]),
+    ("Radar: 100 − 37 = ?", "63", ["67", "73", "53"]), ("Chiqindini tashlang: 8 × 8 = ?", "64", ["56", "72", "54"]),
+    ("Datchik rangi: osmon qanday rang?", "Ko'k", ["Qizil", "Yashil", "Sariq"]), ("Qaysi biri meva?", "Olma", ["Non", "Stol", "Tosh"]),
+    ("Haftada necha kun bor?", "7", ["5", "6", "8"]), ("Toshkent qaysi mamlakat poytaxti?", "O'zbekiston", ["Qozog'iston", "Turkiya", "Eron"]),
+    ("Qaysi raqam eng katta?", "99", ["89", "98", "9"]), ("Yilda necha oy bor?", "12", ["10", "11", "13"]),
+    ("Qaysi hayvon uchadi?", "Burgut", ["Fil", "Ot", "Sher"]),
+]
+
+
+class ImpostorGame(HubGame):
+    key, name, emoji = "impostor", "Josus-aldamchi", "🎭"
+    desc = "Ekipaj topshiriqlarni bajaradi, ichida aldamchilar bor! Jasadni toping, muhokama qiling va aldamchini ovoz bilan chiqarib yuboring."
+    min, max = 4, 10
+    TASKS, MOVE_CD, KILL0, KILL_CD = 3, 3.0, 15.0, 25.0
+    TMEET, TVOTE, TRES, TGAME = 45.0, 30.0, 6.0, 600.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        n = len(self.p)
+        k = 1 if n <= 6 else 2
+        self.imp = set(random.sample(self.p, k))
+        self.alive = set(self.p)
+        self.loc = {u: random.randrange(len(HUB_IMP_ROOMS)) for u in self.p}
+        self.mvr = {u: 0.0 for u in self.p}
+        self.kr = {u: hub_now() + self.KILL0 for u in self.imp}
+        self.meet_left = {u: 1 for u in self.p}
+        self.tasks = {}
+        for u in self.p:
+            if u in self.imp:
+                continue
+            rooms = random.sample(range(len(HUB_IMP_ROOMS)), self.TASKS)
+            self.tasks[u] = [{"r": r, "done": False, "q": random.randrange(len(HUB_IMP_Q))} for r in rooms]
+        self.bodies = []
+        self.feed = {u: [] for u in self.p}
+        self.chat = []
+        self.votes = {}
+        self.ready = set()
+        self.phase = "play"
+        self.deadline = 0
+        self.eject = None
+        self.reason = ""
+        self.after("g", self.TGAME, lambda: self.end("imp", "Vaqt tugadi — topshiriqlar bajarilmadi"))
+
+    # ---- yordamchilar
+    def crew(self):
+        return [u for u in self.p if u not in self.imp]
+
+    def prog(self):
+        tot = sum(len(t) for t in self.tasks.values())
+        done = sum(1 for t in self.tasks.values() for x in t if x["done"])
+        return done, tot
+
+    def tell(self, u, s):
+        f = self.feed.setdefault(u, [])
+        f.append(s)
+        del f[:-5]
+
+    def check_win(self):
+        if self.over:
+            return True
+        ai = [u for u in self.alive if u in self.imp]
+        ac = [u for u in self.alive if u not in self.imp]
+        d, t = self.prog()
+        if not ai:
+            self.end("crew", "Hamma aldamchilar topildi")
+        elif len(ai) >= len(ac):
+            self.end("imp", "Aldamchilar ekipajdan ko'payib ketdi")
+        elif t and d >= t:
+            self.end("crew", "Barcha topshiriqlar bajarildi")
+        return self.over
+
+    def end(self, side, reason):
+        if self.over:
+            return
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        self.side, self.reason = side, reason
+        w = [u for u in self.p if (u in self.imp) == (side == "imp")]
+        self.room.win(w)
+        self.room.after_game()
+
+    # ---- uchrashuv
+    def call_meet(self, caller, body=None):
+        self.cancel("m")
+        self.phase = "meet"
+        self.caller = caller
+        self.body = body
+        self.chat = []
+        self.votes = {}
+        self.ready = set()
+        self.bodies = []
+        self.eject = None
+        self.deadline = hub_ms(self.TMEET)
+        self.after("m", self.TMEET, self.begin_vote)
+
+    def begin_vote(self):
+        if self.phase != "meet":
+            return
+        self.phase = "vote"
+        self.votes = {}
+        self.deadline = hub_ms(self.TVOTE)
+        self.after("m", self.TVOTE, self.tally)
+
+    def tally(self):
+        if self.phase != "vote":
+            return
+        cnt = {}
+        for v in self.votes.values():
+            cnt[v] = cnt.get(v, 0) + 1
+        skip = cnt.pop(0, 0)
+        self.eject = None
+        if cnt:
+            best = max(cnt.values())
+            top = [u for u, c in cnt.items() if c == best]
+            if len(top) == 1 and best > skip:
+                self.eject = top[0]
+        self.tallies = {str(k): v for k, v in cnt.items()}
+        self.skipc = skip
+        self.ej_imp = None
+        if self.eject is not None:
+            self.alive.discard(self.eject)
+            self.ej_imp = self.eject in self.imp
+        self.phase = "result"
+        self.deadline = hub_ms(self.TRES)
+        self.after("m", self.TRES, self.resume)
+
+    def resume(self):
+        if self.phase != "result":
+            return
+        if self.check_win():
+            return
+        self.phase = "play"
+        self.deadline = 0
+        now = hub_now()
+        for u in self.kr:
+            self.kr[u] = max(self.kr[u], now + 10.0)
+        for u in self.p:
+            self.loc[u] = random.randrange(len(HUB_IMP_ROOMS))
+
+    # ---- harakatlar
+    def act(self, uid, m):
+        a = m.get("a")
+        if self.phase == "play":
+            self.act_play(uid, a, m)
+        elif self.phase == "meet":
+            if uid not in self.alive:
+                return
+            if a == "say":
+                s = str(m.get("x") or "").strip()[:80]
+                if s:
+                    self.chat.append((uid, s))
+                    del self.chat[:-40]
+            elif a == "ready":
+                self.ready.add(uid)
+                if all(u in self.ready for u in self.alive):
+                    self.begin_vote()
+        elif self.phase == "vote":
+            if a == "vote" and uid in self.alive and uid not in self.votes:
+                try:
+                    t = int(m.get("w"))
+                except (TypeError, ValueError):
+                    return
+                if t == 0 or t in self.alive:
+                    self.votes[uid] = t
+                    if all(u in self.votes for u in self.alive):
+                        self.tally()
+
+    def act_play(self, uid, a, m):
+        if uid not in self.p:
+            return
+        now = hub_now()
+        if a == "go":
+            try:
+                r = int(m.get("r"))
+            except (TypeError, ValueError):
+                return
+            if 0 <= r < len(HUB_IMP_ROOMS) and r != self.loc[uid] and now >= self.mvr[uid]:
+                self.loc[uid] = r
+                self.mvr[uid] = now + self.MOVE_CD
+        elif a == "ans" and uid in self.tasks:
+            try:
+                ti, k = int(m.get("n")), int(m.get("k"))
+            except (TypeError, ValueError):
+                return
+            if not 0 <= ti < len(self.tasks[uid]):
+                return
+            tk = self.tasks[uid][ti]
+            if tk["done"] or tk["r"] != self.loc[uid]:
+                return
+            opts = self.q_opts(uid, ti)
+            if 0 <= k < len(opts) and opts[k] == HUB_IMP_Q[tk["q"]][1]:
+                tk["done"] = True
+                self.tell(uid, "✅ Topshiriq bajarildi")
+                self.check_win()
+            else:
+                tk["q"] = random.randrange(len(HUB_IMP_Q))
+        elif a == "kill" and uid in self.imp and uid in self.alive and now >= self.kr.get(uid, 0):
+            try:
+                t = int(m.get("w"))
+            except (TypeError, ValueError):
+                return
+            if t in self.alive and t not in self.imp and self.loc[t] == self.loc[uid]:
+                self.alive.discard(t)
+                self.kr[uid] = now + self.KILL_CD
+                r = self.loc[uid]
+                self.bodies.append((t, r))
+                self.tell(t, "💀 Sizni o'ldirishdi! Endi sharpasiz — topshiriqlarni davom ettiring")
+                for w in self.alive:
+                    if self.loc[w] == r and w != uid:
+                        self.tell(w, "😱 Xonada kimdir o'ldirildi!")
+                self.check_win()
+        elif a == "report" and uid in self.alive:
+            if any(r == self.loc[uid] for _, r in self.bodies):
+                self.cancel("g2")
+                self.call_meet(uid, True)
+        elif a == "meet" and uid in self.alive and self.meet_left.get(uid, 0) > 0 and self.loc[uid] == 0:
+            self.meet_left[uid] -= 1
+            self.call_meet(uid, False)
+
+    def q_opts(self, uid, ti):
+        tk = self.tasks[uid][ti]
+        q = HUB_IMP_Q[tk["q"]]
+        opts = [q[1]] + list(q[2])
+        random.Random(hash((uid, ti, tk["q"], self.room.code)) & 0xffff).shuffle(opts)
+        return opts
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            self.alive.discard(uid)
+            if uid in self.tasks:
+                for t in self.tasks[uid]:
+                    t["done"] = True
+            self.votes.pop(uid, None)
+            if self.check_win():
+                return
+            if self.phase == "vote" and all(u in self.votes for u in self.alive):
+                self.tally()
+            elif self.phase == "meet" and all(u in self.ready for u in self.alive):
+                self.begin_vote()
+
+    def view(self, uid):
+        d, t = self.prog()
+        v = {"phase": self.phase, "p": self.p, "alive": sorted(self.alive), "rooms": HUB_IMP_ROOMS,
+             "prog": [d, t], "deadline": self.deadline, "feed": self.feed.get(uid, [])}
+        me_imp = uid in self.imp
+        v["role"] = "imp" if me_imp else "crew"
+        if me_imp:
+            v["mates"] = sorted(self.imp)
+        if self.phase == "over":
+            v.update({"imps": sorted(self.imp), "side": self.side, "reason": self.reason})
+            return v
+        if self.phase == "play":
+            r = self.loc.get(uid, 0)
+            v["loc"] = r
+            v["here"] = [u for u in self.p if u in self.alive and self.loc[u] == r]
+            v["bodies"] = [x for x, rr in self.bodies if rr == r]
+            v["mv"] = hub_ms(max(0.0, self.mvr.get(uid, 0) - hub_now()))
+            if me_imp:
+                v["kill"] = hub_ms(max(0.0, self.kr.get(uid, 0) - hub_now()))
+            if uid in self.tasks:
+                v["tasks"] = [{"r": x["r"], "done": x["done"]} for x in self.tasks[uid]]
+                for i, x in enumerate(self.tasks[uid]):
+                    if not x["done"] and x["r"] == r:
+                        v["q"] = {"t": i, "text": HUB_IMP_Q[x["q"]][0], "opts": self.q_opts(uid, i)}
+                        break
+            v["meets"] = self.meet_left.get(uid, 0)
+        if self.phase in ("meet", "vote", "result"):
+            v["chat"] = [[u, s] for u, s in self.chat]
+            v["caller"] = getattr(self, "caller", None)
+            v["body"] = getattr(self, "body", False)
+            v["ready"] = sorted(self.ready)
+            v["voted"] = sorted(self.votes)
+            v["mine"] = self.votes.get(uid)
+        if self.phase == "result":
+            v.update({"eject": self.eject, "ejimp": self.ej_imp, "tallies": self.tallies, "skipc": self.skipc})
+        return v
+
+
 HUB_GAMES = {g.key: g for g in (DurakGame, BurKozelGame, UnoGame, ShashkaGame, ChessGame, NardGame, QuizGame, BattleshipGame, LiarGame, MafiaGame, SpyGame, DrawGame, StoryGame, FunnyGame, C4Game, ChainGame,
-                                WhoAmIGame, WordleGame, AnagramGame, MathGame, MemoryGame, RpsGame, TodGame, RoyaleGame, DuelGame)}
+                                WhoAmIGame, WordleGame, AnagramGame, MathGame, MemoryGame, RpsGame, TodGame, RoyaleGame, DuelGame, RaceGame, FutGame, Fut1Game, CtfGame, CupGame, DetectiveGame, CastleGame, ZombieGame, SnakeGame, HockeyGame, Hockey1Game, BomberGame,
+                                          ImpostorGame, PokerGame, CrosswordGame, MonopolyGame, RevealGame, SimonGame)}
 
 
 def hub_games_info():
-    return [{"k": g.key, "n": g.name, "e": g.emoji, "d": g.desc, "min": g.min, "max": g.max, "ai": g.ai, "m": 1 if getattr(g, "battle", False) else 0} for g in HUB_GAMES.values()]
+    return [{"k": g.key, "n": g.name, "e": g.emoji, "d": g.desc, "min": g.min, "max": g.max, "ai": g.ai, "m": 1 if getattr(g, "nohome", False) else 0} for g in HUB_GAMES.values()]
 
 
 # ---------------------------------------------------------------- Xona
@@ -28809,6 +32184,90 @@ h2{font-size:17px;margin:18px 0 8px}
 .g-memory{background:linear-gradient(150deg,#6b1f4a,#240a19)}
 .g-rps{background:linear-gradient(150deg,#5a4d0e,#1e1a08)}
 .g-tod{background:linear-gradient(150deg,#6b1f1f,#240a0a)}
+.g-race{background:linear-gradient(150deg,#5a5a1c,#1f2a0a)}
+.g-fut,.g-fut1{background:linear-gradient(150deg,#1c6b2c,#0a2410)}
+.g-ctf{background:linear-gradient(150deg,#6b1c4a,#240a1a)}
+.g-cup{background:linear-gradient(150deg,#6b5a1c,#241e0a)}
+.g-detective{background:linear-gradient(150deg,#2a3a6b,#0a1024)}
+.g-castle{background:linear-gradient(150deg,#5a4a3a,#1e1810)}
+.cup-cat{text-align:center;font-weight:800;margin-top:6px;color:var(--mu,#9aa3c0)}
+.cup-o{display:grid;gap:8px;margin:10px 0}
+.cup-b{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:14px 16px;border-radius:16px;background:var(--card);border:2px solid var(--bd);font-weight:700;text-align:left}
+.cup-b em{display:flex;gap:4px;font-style:normal}
+.cup-b em i{width:22px;height:22px;border-radius:50%;font-style:normal;font-size:11px;display:flex;align-items:center;justify-content:center;color:#fff}
+.cup-b.sel{border-color:var(--ac);background:rgba(124,92,255,.2)}
+.cup-b.ok{border-color:#2fae63;background:rgba(47,174,99,.25)}
+.cup-b.bad{border-color:#e84a5f;background:rgba(232,74,95,.22)}
+.cup-b.dim{opacity:.55}
+.dl{margin-top:10px}.dl div{padding:5px 0;font-size:13px;border-bottom:1px solid var(--bd)}.dl div:last-child{border:0}
+.cas.cur{border-color:var(--ok);box-shadow:0 0 0 2px rgba(56,214,160,.3)}
+.cas-b{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-top:10px}
+.cas-b div{border-radius:10px;padding:6px 2px;text-align:center;background:var(--card2);border:1px solid var(--bd);opacity:.7}
+.cas-b div span{display:block;font-weight:900}.cas-b small{font-size:9px}
+.cas-b div.on{background:rgba(47,174,99,.3);border-color:#2fae63;opacity:1}
+.cas-b div.nx{border-color:var(--ac);opacity:1}
+.g-zombie{background:linear-gradient(150deg,#2a5a1c,#0a1f0a)}
+.g-snake{background:linear-gradient(150deg,#1c5a5a,#0a1f2a)}
+.g-hockey,.g-hockey1{background:linear-gradient(150deg,#1c4a6b,#0a1a24)}
+.g-bomber{background:linear-gradient(150deg,#6b3a1c,#241208)}
+#btz{position:absolute;right:12px;bottom:230px;display:flex;flex-direction:column;gap:8px;pointer-events:auto}
+#btz button{padding:10px 14px;border-radius:14px;background:rgba(20,26,40,.85);color:#fff;font-weight:800;border:1px solid rgba(255,255,255,.35);font-size:13px}
+.g-impostor{background:linear-gradient(150deg,#6b1c2e,#1d0a14)}
+.g-poker{background:linear-gradient(150deg,#0d5a3a,#07241a)}
+.g-crossword{background:linear-gradient(150deg,#1c4f6b,#0a1c24)}
+.g-monopoly{background:linear-gradient(150deg,#6b4a1c,#241a0a)}
+.g-reveal{background:linear-gradient(150deg,#4a1c6b,#180a24)}
+.g-simon{background:linear-gradient(150deg,#1c6b5a,#0a2420)}
+.sm-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;max-width:340px;margin:10px auto}
+.sm-pad{height:128px;border-radius:22px;border:0;opacity:.55;box-shadow:0 8px 0 rgba(0,0,0,.35);transition:transform .08s,opacity .08s,filter .08s}
+.sm-pad.sm0{background:#e53935}.sm-pad.sm1{background:#1e88e5}.sm-pad.sm2{background:#43a047}.sm-pad.sm3{background:#fdd835}
+.sm-pad.lit,.sm-pad:active:not(:disabled){opacity:1;filter:brightness(1.35) saturate(1.2);transform:translateY(5px);box-shadow:0 3px 0 rgba(0,0,0,.35),0 0 34px rgba(255,255,255,.6)}
+.sm-pad:not(:disabled){opacity:.9}
+.rv-box{position:relative;width:min(320px,86vw);aspect-ratio:1;margin:10px auto;border-radius:20px;overflow:hidden;background:var(--card2);border:2px solid var(--bd)}
+.rv-pic{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:min(190px,50vw)}
+.rv-grid{position:absolute;inset:0;display:grid;grid-template-columns:repeat(4,1fr);grid-template-rows:repeat(4,1fr)}
+.rv-t{border:1px solid rgba(255,255,255,.12);background:linear-gradient(135deg,#4a3cb5,#2c2370);border-radius:0;padding:0;transition:opacity .35s}
+.rv-t.open{opacity:0;pointer-events:none}
+.rv-t.mine{opacity:.78}
+.rv-t.mine:not(:disabled):active{opacity:.3}
+.cr-g{display:grid;gap:2px;justify-content:center;margin:10px auto;overflow-x:auto}
+.cr-c{position:relative;background:#f5f1e3;color:#1b1f2a;font-weight:800;display:flex;align-items:center;justify-content:center;border-radius:4px;text-transform:uppercase}
+.cr-c i{position:absolute;left:2px;top:0;font-size:9px;font-style:normal;font-weight:700;color:#8a2b2b}
+.cr-c.ok{background:#b8f0c8}.cr-c.rev{background:#ffe9a8;color:#8a5a00}
+.cr-cl{padding:4px 0;font-size:14px}.cr-cl.done{opacity:.55}.cr-by{color:var(--ok,#38d6a0);font-weight:700}
+.pk-tbl{background:radial-gradient(ellipse at center,#14804f,#0b4a2e);border-radius:24px;padding:12px 8px;margin:8px 0;border:3px solid #0a3320;text-align:center}
+.pk-pot{font-size:16px;margin-bottom:8px;color:#fff}
+.pk-board{display:flex;gap:5px;justify-content:center}
+.cd.tb.empty{background:rgba(255,255,255,.08);box-shadow:inset 0 0 0 2px rgba(255,255,255,.2)}
+.cd.tb.big{width:60px;height:86px}.cd.tb.big .cn{font-size:16px}.cd.tb.big .big{font-size:30px}
+.pk-me{display:flex;gap:8px;justify-content:center;margin:6px 0}
+.pk-pl{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0}
+.pk-p{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:14px;background:var(--card);border:2px solid var(--bd);flex-wrap:wrap}
+.pk-p.me{border-color:var(--ac)}.pk-p.turn{border-color:#ffd54a;box-shadow:0 0 14px rgba(255,213,74,.5)}.pk-p.fold{opacity:.45}
+.pk-p i{font-style:normal;font-size:10px;background:#ffd54a;color:#222;border-radius:99px;padding:1px 6px;margin-left:2px;font-weight:800}
+.pk-hc{display:flex;gap:3px;align-items:center;flex-basis:100%}
+.pk-act{display:flex;gap:8px;margin:8px 0}.pk-act .btn{flex:1;padding:12px 6px}
+.mp-b{display:grid;grid-template-columns:repeat(7,1fr);grid-template-rows:repeat(7,1fr);gap:2px;aspect-ratio:1;margin:8px 0}
+.mp-t{position:relative;background:var(--card);border-radius:6px;overflow:hidden;font-size:8px;line-height:1.1;padding:2px;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;text-align:center;min-width:0}
+.mp-t.spc{background:var(--card2)}.mp-t.offer{outline:2px solid #ffd54a}
+.mp-s{align-self:stretch;height:5px;margin:-2px -2px 1px}
+.mp-n{font-weight:700;font-size:8px;word-break:break-all}.mp-pr{font-size:8px;opacity:.7}
+.mp-o{position:absolute;right:0;bottom:0;font-size:7px;color:#fff;min-width:9px;height:9px;border-radius:5px 0 0 0;text-align:center;line-height:9px}
+.mp-k{position:absolute;left:1px;bottom:1px;display:flex;gap:1px;flex-wrap:wrap}
+.mp-k i{width:12px;height:12px;border-radius:50%;font-style:normal;font-size:8px;font-weight:800;color:#fff;display:flex;align-items:center;justify-content:center;box-shadow:0 0 0 1px #fff}
+.mp-c{grid-row:2/7;grid-column:2/7;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;padding:4px}
+.mp-c .btn{padding:8px 10px;font-size:13px}
+.mp-dice{font-size:18px;font-weight:800}.mp-turn{font-size:13px}
+.mp-log{font-size:12px;opacity:.85;margin:6px 0;line-height:1.4}.mp-dot{width:14px;height:14px;border-radius:4px;flex:none}
+.im-bar{position:relative;height:24px;background:var(--card2);border-radius:99px;overflow:hidden;margin:6px 0}
+.im-bar div{position:absolute;left:0;top:0;bottom:0;background:linear-gradient(90deg,#38d6a0,#2aa37a);transition:width .4s}
+.im-bar span{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
+.im-role{padding:8px 12px;border-radius:14px;margin:6px 0;font-size:14px;background:rgba(56,214,160,.12);border:1px solid #38d6a0}
+.im-role.imp{background:rgba(255,92,92,.15);border-color:#ff5c5c}
+.im-rooms{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin:6px 0}
+.im-r{padding:10px 4px;border-radius:12px;background:var(--card);border:2px solid var(--bd);font-weight:700;font-size:13px}.im-r.on{border-color:var(--ac);background:rgba(124,92,255,.2)}
+.im-here{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.im-u{display:flex;align-items:center;gap:6px;background:var(--card2);padding:4px 8px;border-radius:99px;font-size:13px}.im-u.dead{opacity:.8}
+.im-q{margin-top:8px}.im-chat{max-height:220px;overflow-y:auto;background:var(--card2);border-radius:14px;padding:8px 10px;margin:8px 0}.im-m{font-size:14px;padding:2px 0}
 .bt-home{display:grid;gap:10px;margin:12px 0}
 .bt-home .btn{justify-content:flex-start;text-align:left;padding:14px 16px}
 .bt-home .btn span:last-child{display:flex;flex-direction:column}
@@ -29319,6 +32778,8 @@ function onMsg(m) {
   else if (t === "left") { closePeer(m.u); }
   else if (t === "rtc") { onRtc(m); }
   else if (t === "bm") { btOnMap(m); }
+  else if (t === "rm") { btOnRm(m); }
+  else if (t === "rt") { btOnRt(m); }
   else if (t === "bt") { btOnSnap(m); }
   else if (t === "react") { showReact(m); }
   else if (t === "friends") { S.friends = m.list || []; friendsSheet(); }
@@ -29625,7 +33086,7 @@ function renderGame() {
   var R = S.room, v = S.view, g = gameInfo(R.game);
   topBar(g.e + " " + esc(g.n), true);
   $("#dock").style.display = "none";
-  var fn = {nard: rNard, uno: rUno, quiz: rQuiz, bship: rBship, liar: rLiar, burkozel: rBur, chess: rChess, shashka: rShashka, durak: rDurak, mafia: rMafia, spy: rSpy, draw: rDraw, story: rStory, funny: rFunny, c4: rC4, chain: rChain, whoami: rWho, wordle: rWord, anagram: rRace, math: rRace, memory: rMem, rps: rRps, tod: rTod, royale: rBattle, duel: rBattle}[R.game];
+  var fn = {nard: rNard, uno: rUno, quiz: rQuiz, bship: rBship, liar: rLiar, burkozel: rBur, chess: rChess, shashka: rShashka, durak: rDurak, mafia: rMafia, spy: rSpy, draw: rDraw, story: rStory, funny: rFunny, c4: rC4, chain: rChain, whoami: rWho, wordle: rWord, anagram: rRace, math: rRace, memory: rMem, rps: rRps, tod: rTod, royale: rBattle, duel: rBattle, ctf: rBattle, zombie: rBattle, snake: rRt, bomber: rRt, hockey: rRt, hockey1: rRt, race: rRt, fut: rRt, fut1: rRt, cup: rCup, detective: rDet, castle: rCas, impostor: rImp, poker: rPoker, crossword: rCross, monopoly: rMono, reveal: rReveal, simon: rSimon}[R.game];
   var h = "";
   if (S.micOn && v.talk === false) h += '<div class="muted-bar">🔇 Hozir gaplashish mumkin emas</div>';
   var body = fn ? fn(v) : "";
@@ -30415,17 +33876,21 @@ function btOnSnap(m) {
   BT.snaps.push({at: now, m: m}); if (BT.snaps.length > 4) BT.snaps.shift();
   (m.ev || []).forEach(function (e) {
     if (e[0] === "k") { BT.feed.push({t: now, x: (e[1] ? e[1] + "  ➜  " : "☠️ ") + e[2] + "  (" + e[3] + ")"}); if (BT.feed.length > 6) BT.feed.shift(); }
+    else if (e[0] === "f") { BT.feed.push({t: now, x: e[1]}); if (BT.feed.length > 6) BT.feed.shift(); }
     else if (e[0] === "h") { BT.flash = 1; if (now - (BT.lastBuzz || 0) > 250) { BT.lastBuzz = now; buzz(); } }
     else if (e[0] === "d") BT.hitm = now;
+    else if (e[0] === "tr") { (BT.fx = BT.fx || []).push({k: "t", x1: e[1], y1: e[2], x2: e[3], y2: e[4], t: now}); }
+    else if (e[0] === "x2") { (BT.fx = BT.fx || []).push({k: "e", x: e[1], y: e[2], t: now}); buzz(); }
   });
 }
 function btMount() {
   if (!BT) return;
   if ($("#btw") && BT.cv) { BT.mounted = true; return; }
   var w = document.createElement("div"); w.id = "btw";
-  w.innerHTML = '<canvas id="bt"></canvas><div id="bto"><button id="btpk" class="btpk" data-a="bt_pick" style="display:none"></button><div id="btdead" style="display:none"></div></div>';
+  w.innerHTML = '<canvas id="bt"></canvas><div id="bto"><button id="btpk" class="btpk" data-a="bt_pick" style="display:none"></button><div id="btz" style="display:none"><button id="btz1" data-a="zb_m">💣 Mina · 20🪙</button><button id="btz2" data-a="zb_t">🔫 Turel · 70🪙</button></div><div id="btdead" style="display:none"></div></div>';
   document.body.appendChild(w);
   BT.cv = $("#bt"); BT.ctx = BT.cv.getContext("2d"); BT.mounted = true; BT.nk = -2;
+  if (BT.map && BT.map.mode === "zombie") $("#btz").style.display = "flex";
   btBind(BT.cv); btLayout();
   BT.raf = requestAnimationFrame(btFrame);
 }
@@ -30483,12 +33948,12 @@ function btInput() {
   I.x = Math.round(mx * 100) / 100; I.y = Math.round(my * 100) / 100; I.a = Math.round(a * 100) / 100; I.f = f;
 }
 function btSend(now) {
-  btInput();
+  if (BT.rt) rtInput(); else btInput();
   if (now - BT.lastSend < 80) return;
-  var I = BT.inp, key = I.x + "," + I.y + "," + I.a + "," + I.f, force = BT.pk || BT.sw;
+  var I = BT.inp, key = I.x + "," + I.y + "," + I.a + "," + I.f, force = BT.pk || BT.sw || BT.pl;
   if (force || key !== BT.sent || now - BT.lastSend > 400) {
-    send({t: "in", x: I.x, y: I.y, a: I.a, f: I.f, pk: BT.pk ? 1 : 0, sw: BT.sw ? 1 : 0});
-    BT.sent = key; BT.lastSend = now; BT.pk = 0; BT.sw = 0;
+    send({t: "in", x: I.x, y: I.y, a: I.a, f: I.f, pk: BT.pk ? 1 : 0, sw: BT.sw ? 1 : 0, pl: BT.pl || undefined});
+    BT.sent = key; BT.lastSend = now; BT.pk = 0; BT.sw = 0; BT.pl = 0;
   }
 }
 // snapshotlar orasida silliq harakat (110 ms kechikish bilan)
@@ -30520,6 +33985,7 @@ function btFrame(ts) {
 function btRR(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
 function btText(c, t, x, y, size, col, al, bold) { c.font = (bold ? "800 " : "600 ") + size + "px system-ui,sans-serif"; c.textAlign = al || "left"; c.textBaseline = "middle"; c.lineWidth = 3; c.strokeStyle = "rgba(0,0,0,.65)"; c.strokeText(t, x, y); c.fillStyle = col || "#fff"; c.fillText(t, x, y); }
 function btDraw(now) {
+  if (BT.rt) return BT.kind === "race" ? rcDraw(now) : BT.kind === "snake" ? snDraw(now) : BT.kind === "bomber" ? bmDraw(now) : ftDraw(now);
   var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, st = btState(now), map = BT.map;
   c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#0b1610"; c.fillRect(0, 0, w, h);
   if (!st) { btText(c, "Jang maydoni yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
@@ -30557,6 +34023,18 @@ function btDraw(now) {
     c.fillStyle = "#a47c52"; c.fillRect(r[0], r[1] - 5, r[2], r[3]);
     c.strokeStyle = "rgba(0,0,0,.35)"; c.lineWidth = 1; c.strokeRect(r[0], r[1] - 5, r[2], r[3]);
   });
+  if (map.mode === "zombie") btZom(c, m, now);
+  if (map.mode === "ctf") {
+    (map.bases || []).forEach(function (b, i) {
+      var al = i === myT; c.fillStyle = al ? "rgba(56,214,160,.16)" : "rgba(255,92,92,.16)"; c.strokeStyle = al ? "#38d6a0" : "#ff5c5c"; c.lineWidth = 4;
+      c.beginPath(); c.arc(b[0], b[1], 70, 0, 6.3); c.fill(); c.stroke();
+    });
+    (m.fl || []).forEach(function (f, i) {
+      var al = i === myT, x = f[1], y = f[2] - (f[0] === "c" ? 34 : 0);
+      c.strokeStyle = "#ddd"; c.lineWidth = 3; c.beginPath(); c.moveTo(x, y + 10); c.lineTo(x, y - 24); c.stroke();
+      c.fillStyle = al ? "#38d6a0" : "#ff5c5c"; c.beginPath(); c.moveTo(x, y - 24); c.lineTo(x + 24 + Math.sin(now / 150) * 3, y - 16); c.lineTo(x, y - 8); c.closePath(); c.fill();
+    });
+  }
   // o'qlar
   c.lineCap = "round";
   (m.bl || []).forEach(function (b) {
@@ -30579,27 +34057,33 @@ function btDraw(now) {
   st.ps.forEach(function (p) { if (p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1) return; pl(p.x, p.y, p.a, p.hp, p.u, T[p.u] === myT && p.u !== myU ? 1 : 2); });
   pl(cx, cy, BT.inp.f || BT.joyR || BT.mouse ? BT.inp.a : m.me[2], m.me[3], vU, vU === myU ? 0 : (T[vU] === myT ? 1 : 2));
   // doira
-  var z = m.z;
+  var z = m.z, ctf = map.mode === "ctf", zom = map.mode === "zombie", nz = ctf || zom;
+  if (!nz) {
   c.fillStyle = "rgba(230,30,30,.24)"; c.beginPath(); c.rect(x0, y0, x1 - x0, y1 - y0); c.moveTo(z[0] + z[2], z[1]); c.arc(z[0], z[1], z[2], 0, 6.2832, true); c.fill("evenodd");
   c.strokeStyle = "#fff"; c.lineWidth = 3 / sc; c.beginPath(); c.arc(z[0], z[1], z[2], 0, 6.3); c.stroke();
   if (z[6] !== 2) { c.strokeStyle = "rgba(255,255,255,.7)"; c.lineWidth = 2 / sc; c.setLineDash([14 / sc, 10 / sc]); c.beginPath(); c.arc(z[3], z[4], z[5], 0, 6.3); c.stroke(); c.setLineDash([]); }
+  }
   // ---------- HUD
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
   var outside = Math.hypot(cx - z[0], cy - z[1]) > z[2];
   if (BT.flash > 0.02) { c.fillStyle = "rgba(255,0,0," + (BT.flash * 0.35).toFixed(3) + ")"; c.fillRect(0, 0, w, h); BT.flash *= 0.9; }
-  c.fillStyle = "rgba(0,0,0,.5)"; btRR(c, 8, 8, 118, 28, 14); c.fill();
-  btText(c, "👥 " + m.al + "   ☠️ " + (m.kl || 0), 18, 22, 14, "#fff", "left", true);
+  c.fillStyle = "rgba(0,0,0,.5)"; btRR(c, 8, 8, zom ? 150 : ctf ? 112 : 118, 28, 14); c.fill();
+  if (zom) btText(c, "🌊 " + m.wv[0] + "/" + map.waves + "  🧟 " + m.wv[1], 18, 22, 14, "#fff", "left", true);
+  else if (ctf) btText(c, "🟢 " + (m.sc ? m.sc[myT] : 0) + " : " + (m.sc ? m.sc[1 - myT] : 0) + " 🔴", 18, 22, 14, "#fff", "left", true);
+  else btText(c, "👥 " + m.al + "   ☠️ " + (m.kl || 0), 18, 22, 14, "#fff", "left", true);
   // kichik xarita
   var ms = 92, mk = ms / W, mx = 8, my = 42;
   c.fillStyle = "rgba(10,20,14,.7)"; btRR(c, mx, my, ms, ms, 8); c.fill(); c.save(); btRR(c, mx, my, ms, ms, 8); c.clip();
-  c.strokeStyle = "#fff"; c.lineWidth = 1.5; c.beginPath(); c.arc(mx + z[0] * mk, my + z[1] * mk, Math.max(1, z[2] * mk), 0, 6.3); c.stroke();
-  if (z[6] !== 2) { c.strokeStyle = "rgba(255,255,255,.5)"; c.setLineDash([3, 3]); c.beginPath(); c.arc(mx + z[3] * mk, my + z[4] * mk, Math.max(1, z[5] * mk), 0, 6.3); c.stroke(); c.setLineDash([]); }
+  if (!nz) { c.strokeStyle = "#fff"; c.lineWidth = 1.5; c.beginPath(); c.arc(mx + z[0] * mk, my + z[1] * mk, Math.max(1, z[2] * mk), 0, 6.3); c.stroke(); }
+  if (ctf) (map.bases || []).forEach(function (b, i) { c.fillStyle = i === myT ? "#38d6a0" : "#ff5c5c"; c.fillRect(mx + b[0] * mk - 3, my + b[1] * mk - 3, 6, 6); });
+  if (zom) (m.zb || []).forEach(function (q) { c.fillStyle = "#ff5c5c"; c.fillRect(mx + q[1] * mk - 1, my + q[2] * mk - 1, 2, 2); });
+  if (!nz && z[6] !== 2) { c.strokeStyle = "rgba(255,255,255,.5)"; c.setLineDash([3, 3]); c.beginPath(); c.arc(mx + z[3] * mk, my + z[4] * mk, Math.max(1, z[5] * mk), 0, 6.3); c.stroke(); c.setLineDash([]); }
   (m.tmt || []).forEach(function (t) { c.fillStyle = "#38d6a0"; c.beginPath(); c.arc(mx + t[1] * mk, my + t[2] * mk, 2.6, 0, 6.3); c.fill(); });
   c.fillStyle = "#4da3ff"; c.beginPath(); c.arc(mx + cx * mk, my + cy * mk, 3.4, 0, 6.3); c.fill(); c.restore();
   // doira holati
-  var zt = z[6] === 0 ? "🟢 Doira " + Math.ceil(z[7]) + " s dan keyin kichrayadi" : z[6] === 1 ? "🔴 Doira kichrayapti!" : "🔴 Oxirgi doira";
-  btText(c, zt, w / 2 + 52, 22, 12, "#fff", "center", true);
-  if (outside && m.tm >= 0 && !m.dead && Math.floor(now / 400) % 2 === 0) btText(c, "⚠️ Doiradan tashqaridasiz! Ichkariga yuguring", w / 2, 44, 14, "#ff9d9d", "center", true);
+  var zt = zom ? (m.wv[3] === "rest" ? "☕ Dam oling · keyingi to'lqin " + Math.ceil(m.wv[4]) + " s" : "⚔️ Zombilarni to'xtating!") : ctf ? "⏱ " + rtMMSS(m.tl) + " · " + map.cap + " ochkogacha" : z[6] === 0 ? "🟢 Doira " + Math.ceil(z[7]) + " s dan keyin kichrayadi" : z[6] === 1 ? "🔴 Doira kichrayapti!" : "🔴 Oxirgi doira";
+  btText(c, zt, w / 2 + (nz ? 70 : 52), 22, 12, "#fff", "center", true);
+  if (!nz && outside && m.tm >= 0 && !m.dead && Math.floor(now / 400) % 2 === 0) btText(c, "⚠️ Doiradan tashqaridasiz! Ichkariga yuguring", w / 2, 44, 14, "#ff9d9d", "center", true);
   // o'ldirish lentasi
   var fy = 22; BT.feed.forEach(function (f) { if (now - f.t > 7000) return; btText(c, f.x, w - 10, fy, 11, "#fff", "right"); fy += 16; });
   if (now - BT.hitm < 180) { c.strokeStyle = "#fff"; c.lineWidth = 2.5; c.beginPath(); var hx = w / 2, hy = h / 2; c.moveTo(hx - 12, hy - 12); c.lineTo(hx - 5, hy - 5); c.moveTo(hx + 12, hy - 12); c.lineTo(hx + 5, hy - 5); c.moveTo(hx - 12, hy + 12); c.lineTo(hx - 5, hy + 5); c.moveTo(hx + 12, hy + 12); c.lineTo(hx + 5, hy + 5); c.stroke(); }
@@ -30610,7 +34094,9 @@ function btDraw(now) {
     c.fillStyle = "#3a3f4d"; c.fillRect(bx0, by0, bw, 9); c.fillStyle = m.me[3] > 50 ? "#38d6a0" : m.me[3] > 25 ? "#ffd54a" : "#ff5c5c"; c.fillRect(bx0, by0, bw * Math.max(0, m.me[3]) / 100, 9);
     if (m.me[4] > 0) { c.fillStyle = "#4da3ff"; c.fillRect(bx0, by0 - 5, bw * m.me[4] / 50, 4); }
     btText(c, BT_WN[m.me[6]] + "   🔶 " + m.me[5] + "   ❤️ " + Math.ceil(m.me[3]), w / 2, by0 - 13, 12, m.me[5] > 0 ? "#fff" : "#ff9d9d", "center", true);
-  } else btText(c, "👁 Kuzatyapsiz: " + (map.names[vU] || ""), w / 2, h - 28, 14, "#fff", "center", true);
+  } else btText(c, zom ? "💀 Keyingi to'lqinda tirilasiz" : ctf ? "💀 Qayta tirilish: " + Math.ceil(m.rs) + " s" : "👁 Kuzatyapsiz: " + (map.names[vU] || ""), w / 2, h - 28, 14, "#fff", "center", true);
+  if (zom && !m.dead) btText(c, "🪙 " + m.cn, w / 2, h - 62, 14, "#ffd54a", "center", true);
+  if (zom && BT.cn !== m.cn) { BT.cn = m.cn; var zm1 = $("#btz1"), zt1 = $("#btz2"); if (zm1) zm1.style.opacity = m.cn >= 20 ? 1 : 0.45; if (zt1) zt1.style.opacity = m.cn >= 70 ? 1 : 0.45; }
   // joystiklar
   [[BT.joyL, 0.2, "🏃"], [BT.joyR, 0.8, "🎯"]].forEach(function (s) {
     var j = s[0]; if (m.dead) return;
@@ -30635,7 +34121,7 @@ function btOverlay(v) {
   } else { d.style.display = "none"; d.innerHTML = ""; }
 }
 function rBattle(v) {
-  if (v.phase === "over") { var h = battleResult(v); btReset(); return h; }
+  if (v.phase === "over") { var h = v.mode === "ctf" ? ctfResult(v) : v.mode === "zombie" ? zomResult(v) : battleResult(v); btReset(); return h; }
   if (!BT || !BT.map) return '<div class="c mu pulse" style="padding:60px 0">Jang maydoni yuklanmoqda...</div>';
   btMount(); btOverlay(v); return "";
 }
@@ -30675,6 +34161,687 @@ function renderRoyaleLobby() {
   d.innerHTML = '<button class="btn" data-a="bt_ready"' + (ready ? " disabled" : "") + ">" + (ready ? "✅ Tayyorsiz — boshqalarni kuting" : "⚔️ Boshlash") + "</button>";
 }
 
+// ================= REAL VAQTLI O'YINLAR: poyga va futbol =================
+function btOnRm(m) { btUnmount(); BT = btNew(m); BT.kind = m.k; BT.rt = true; BT.flip = (m.k === "fut" && m.team === 1); BT.goalAt = 0; BT.goalTeam = -1; render(); }
+function btOnRt(m) {
+  if (!BT || !BT.rt) return;
+  var now = performance.now();
+  if (BT.kind === "snake") snOnEv(m, now);
+  BT.snaps.push({at: now, m: m}); if (BT.snaps.length > 5) BT.snaps.shift();
+  (m.ev || []).forEach(function (e) { if (e[0] === "g") { BT.goalAt = now; BT.goalTeam = e[1]; BT.goalBy = e[2]; buzz(); } });
+}
+function rtPair() {
+  var q = BT.snaps; if (!q.length) return null;
+  var rt = performance.now() - 120, a = q[0], b = null;
+  for (var i = q.length - 1; i >= 0; i--) { if (q[i].at <= rt) { a = q[i]; b = q[i + 1] || null; break; } }
+  var f = b ? Math.min(1, Math.max(0, (rt - a.at) / Math.max(1, b.at - a.at))) : 0;
+  return {a: a.m, b: b ? b.m : null, f: f, last: q[q.length - 1].m};
+}
+function rtLerpAng(a, b, f) { var d = b - a; while (d > Math.PI) d -= 2 * Math.PI; while (d < -Math.PI) d += 2 * Math.PI; return a + d * f; }
+function rtInput() {
+  if (BT.kind === "snake") return snInput();
+  if (BT.kind === "bomber") return bmInput();
+  var I = BT.inp, mx = 0, my = 0, f = 0, a = I.a, j = BT.joyL, K = BT.keys, jr = BT.joyR;
+  if (j) { var dx = j.x - j.ox, dy = j.y - j.oy, l = Math.hypot(dx, dy); if (l > 6) { var k = Math.min(1, l / 52); mx = dx / l * k; my = dy / l * k; } }
+  if (BT.kind === "race") {
+    if (K.KeyA || K.ArrowLeft) mx -= 1; if (K.KeyD || K.ArrowRight) mx += 1;
+    var gy = 0;
+    if (jr) { var ry = jr.y - jr.oy; gy = ry > 14 ? Math.min(1, ry / 45) : -1; }   // ushlab turish = gaz, pastga tortish = tormoz
+    if (K.KeyW || K.ArrowUp) gy = -1; if (K.KeyS || K.ArrowDown) gy = 1;
+    I.x = Math.round(Math.max(-1, Math.min(1, mx)) * 100) / 100; I.y = gy; I.a = 0; I.f = 0; return;
+  }
+  if (K.KeyA || K.ArrowLeft) mx -= 1; if (K.KeyD || K.ArrowRight) mx += 1; if (K.KeyW || K.ArrowUp) my -= 1; if (K.KeyS || K.ArrowDown) my += 1;
+  var l2 = Math.hypot(mx, my); if (l2 > 1) { mx /= l2; my /= l2; }
+  if (BT.flip) { mx = -mx; my = -my; }
+  f = (jr || K.Space) ? 1 : 0;
+  var P = BT.lastP;
+  if (jr && Math.hypot(jr.x - jr.ox, jr.y - jr.oy) > 12) { a = Math.atan2(jr.y - jr.oy, jr.x - jr.ox) + (BT.flip ? Math.PI : 0); }
+  else if (P) { var bx = P.b[0] - P.me[0], by = P.b[1] - P.me[1], bl = Math.hypot(bx, by) || 1, gyy = (BT.map.team === 0 ? 0 : BT.map.H), gx = P.b[0] - BT.map.W / 2, gy2 = P.b[1] - gyy, gl = Math.hypot(gx, gy2) || 1; a = Math.atan2(by / bl - gy2 / gl * 0.9, bx / bl - gx / gl * 0.9); }
+  I.x = Math.round(mx * 100) / 100; I.y = Math.round(my * 100) / 100; I.a = Math.round(a * 100) / 100; I.f = f;
+}
+function btJoys(c, w, h, labels) {
+  [[BT.joyL, 0.2, labels[0]], [BT.joyR, 0.8, labels[1]]].forEach(function (s) {
+    var j = s[0];
+    if (!j) { c.strokeStyle = "rgba(255,255,255,.2)"; c.lineWidth = 2; c.beginPath(); c.arc(w * s[1], h - 90, 40, 0, 6.3); c.stroke(); c.font = "600 12px system-ui"; c.fillStyle = "rgba(255,255,255,.55)"; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText(s[2], w * s[1], h - 90); return; }
+    var dx = j.x - j.ox, dy = j.y - j.oy, l = Math.hypot(dx, dy), k = l > 52 ? 52 / l : 1;
+    c.fillStyle = "rgba(255,255,255,.08)"; c.strokeStyle = "rgba(255,255,255,.4)"; c.lineWidth = 2; c.beginPath(); c.arc(j.ox, j.oy, 52, 0, 6.3); c.fill(); c.stroke();
+    c.fillStyle = "rgba(255,255,255,.55)"; c.beginPath(); c.arc(j.ox + dx * k, j.oy + dy * k, 22, 0, 6.3); c.fill();
+  });
+}
+function rtMMSS(s) { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ":" + ("0" + (s % 60)).slice(-2); }
+
+// ---------- Poyga ----------
+function rcDraw(now) {
+  var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, P = rtPair(), M = BT.map;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#1c3a22"; c.fillRect(0, 0, w, h);
+  if (!P) { btText(c, "Poyga yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
+  var cars = {};
+  P.a.cs.forEach(function (r) { cars[r[0]] = {u: r[0], x: r[1], y: r[2], h: r[3], v: r[4], sp: r[5], bo: r[6]}; });
+  if (P.b) P.b.cs.forEach(function (r) { var o = cars[r[0]]; if (o) { o.x += (r[1] - o.x) * P.f; o.y += (r[2] - o.y) * P.f; o.h = rtLerpAng(o.h, r[3], P.f); o.v = r[4]; o.sp = r[5]; o.bo = r[6]; } });
+  var me = cars[M.me] || cars[Object.keys(cars)[0]], L = P.last;
+  var sc = Math.max(0.5, Math.min(1.1, Math.min(w, h) / 560));
+  if (BT.ox == null) { BT.ox = me.x; BT.oy = me.y; } else { BT.ox += (me.x - BT.ox) * 0.5; BT.oy += (me.y - BT.oy) * 0.5; }
+  var cx = BT.ox, cy = BT.oy;
+  c.setTransform(dpr * sc, 0, 0, dpr * sc, dpr * (w / 2 - cx * sc), dpr * (h * 0.58 - cy * sc));
+  c.fillStyle = "#26502e"; c.fillRect(0, 0, M.WW, M.WH);
+  c.strokeStyle = "rgba(255,255,255,.05)"; c.lineWidth = 1; c.beginPath();
+  for (var gx = 0; gx <= M.WW; gx += 150) { c.moveTo(gx, 0); c.lineTo(gx, M.WH); }
+  for (var gy = 0; gy <= M.WH; gy += 150) { c.moveTo(0, gy); c.lineTo(M.WW, gy); }
+  c.stroke();
+  var cl = M.cl;
+  c.lineJoin = "round"; c.lineCap = "round";
+  var path = function () { c.beginPath(); c.moveTo(cl[0][0], cl[0][1]); for (var i = 1; i < cl.length; i++) c.lineTo(cl[i][0], cl[i][1]); c.closePath(); };
+  path(); c.strokeStyle = "#e9e9e9"; c.lineWidth = M.hw * 2 + 16; c.stroke();
+  path(); c.strokeStyle = "#3b404c"; c.lineWidth = M.hw * 2; c.stroke();
+  path(); c.strokeStyle = "rgba(255,255,255,.3)"; c.lineWidth = 3; c.setLineDash([26, 28]); c.stroke(); c.setLineDash([]);
+  // start chizig'i
+  var a0 = Math.atan2(cl[1][1] - cl[0][1], cl[1][0] - cl[0][0]);
+  c.save(); c.translate(cl[0][0], cl[0][1]); c.rotate(a0);
+  for (var k = 0; k < 8; k++) for (var t = 0; t < 2; t++) { c.fillStyle = (k + t) % 2 ? "#111" : "#fff"; c.fillRect(-10 + t * 10, -M.hw + k * (M.hw * 2 / 8), 10, M.hw * 2 / 8); }
+  c.restore();
+  M.obs.forEach(function (o) {
+    var kd = o[0], x = o[1], y = o[2], r = o[3];
+    if (kd === "o") { c.fillStyle = "rgba(20,10,40,.85)"; c.beginPath(); c.ellipse(x, y, r, r * 0.75, 0.5, 0, 6.3); c.fill(); c.fillStyle = "rgba(130,90,220,.35)"; c.beginPath(); c.ellipse(x - 4, y - 3, r * 0.5, r * 0.3, 0.5, 0, 6.3); c.fill(); }
+    else if (kd === "c") { c.fillStyle = "rgba(0,0,0,.3)"; c.beginPath(); c.arc(x + 3, y + 4, r, 0, 6.3); c.fill(); c.fillStyle = "#ff7a1a"; c.beginPath(); c.arc(x, y, r, 0, 6.3); c.fill(); c.fillStyle = "#fff"; c.beginPath(); c.arc(x, y, r * 0.5, 0, 6.3); c.fill(); c.fillStyle = "#ff7a1a"; c.beginPath(); c.arc(x, y, r * 0.22, 0, 6.3); c.fill(); }
+    else { c.fillStyle = "rgba(255,213,74,.28)"; c.beginPath(); c.arc(x, y, r, 0, 6.3); c.fill(); c.strokeStyle = "#ffd54a"; c.lineWidth = 4; for (var q = -1; q <= 1; q++) { c.beginPath(); c.moveTo(x - 10, y + q * 9 - 5); c.lineTo(x, y + q * 9 + 4); c.lineTo(x + 10, y + q * 9 - 5); c.stroke(); } }
+  });
+  var order = Object.keys(cars).map(function (u) { return cars[u]; }).sort(function (a, b) { return (a.u === M.me) - (b.u === M.me); });
+  order.forEach(function (r) {
+    c.save(); c.translate(r.x, r.y); c.rotate(r.h + (r.sp ? Math.sin(now / 40) * 0.5 : 0));
+    if (r.bo) { c.fillStyle = "#ffb02e"; c.beginPath(); c.moveTo(-20, -5); c.lineTo(-38 - Math.random() * 8, 0); c.lineTo(-20, 5); c.fill(); }
+    c.fillStyle = "rgba(0,0,0,.35)"; c.fillRect(-18, -8, 38, 22);
+    c.fillStyle = "#111"; c.fillRect(-14, -13, 9, 5); c.fillRect(6, -13, 9, 5); c.fillRect(-14, 8, 9, 5); c.fillRect(6, 8, 9, 5);
+    c.fillStyle = colorOf(r.u); btRR(c, -19, -9, 38, 18, 6); c.fill(); c.strokeStyle = "rgba(0,0,0,.5)"; c.lineWidth = 2; c.stroke();
+    c.fillStyle = "rgba(20,30,50,.85)"; c.fillRect(2, -6, 9, 12);
+    c.restore();
+    if (r.u !== M.me) btText(c, (M.names[r.u] || "").slice(0, 10), r.x, r.y - 28, 11, "#fff", "center");
+  });
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  btText(c, "🏁 " + L.lp + "/" + M.laps + "   🥇 " + L.pos + "/" + L.rk.length, 14, 22, 14, "#fff", "left", true);
+  L.rk.slice(0, 5).forEach(function (u, i) { btText(c, (i + 1) + ". " + (M.names[u] || "").slice(0, 9), w - 10, 22 + i * 15, 11, u === M.me ? "#ffe27a" : "#fff", "right", u === M.me); });
+  // kichik xarita
+  var mw = 104, mk = mw / M.WW, mh = M.WH * mk, mx0 = 8, my0 = 36;
+  c.fillStyle = "rgba(10,20,14,.65)"; btRR(c, mx0 - 4, my0 - 4, mw + 8, mh + 8, 8); c.fill();
+  c.strokeStyle = "#9aa0ad"; c.lineWidth = 3; c.beginPath(); cl.forEach(function (p, i) { var X = mx0 + p[0] * mk, Y = my0 + p[1] * mk; i ? c.lineTo(X, Y) : c.moveTo(X, Y); }); c.closePath(); c.stroke();
+  order.forEach(function (r) { c.fillStyle = r.u === M.me ? "#fff" : colorOf(r.u); c.beginPath(); c.arc(mx0 + r.x * mk, my0 + r.y * mk, r.u === M.me ? 3.6 : 2.6, 0, 6.3); c.fill(); });
+  btText(c, Math.round(me.v * 0.36) + " km/soat", w / 2, h - 14, 13, "#fff", "center", true);
+  btJoys(c, w, h, ["↔ burilish", "gaz / tormoz"]);
+  if (L.tm < 0) { btText(c, String(Math.ceil(-L.tm)), w / 2, h * 0.38, 76, "#fff", "center", true); btText(c, "Tayyor bo'ling!", w / 2, h * 0.38 + 54, 16, "#ffe27a", "center", true); }
+  else if (L.tm < 1.2) btText(c, "BOSHLANDI! 🏁", w / 2, h * 0.38, 30, "#9cf3d4", "center", true);
+  if (L.fin) btText(c, "🏁 Tugatdingiz! Boshqalarni kuting", w / 2, h * 0.38, 18, "#ffe27a", "center", true);
+}
+
+// ---------- Futbol ----------
+function ftDraw(now) {
+  var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, P = rtPair(), M = BT.map;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#12301b"; c.fillRect(0, 0, w, h);
+  if (!P) { btText(c, "Maydon yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
+  var ps = {}, L = P.last;
+  P.a.ps.forEach(function (r) { ps[r[0]] = {u: r[0], x: r[1], y: r[2], a: r[3]}; });
+  var ball = {x: P.a.b[0], y: P.a.b[1]};
+  if (P.b) { P.b.ps.forEach(function (r) { var o = ps[r[0]]; if (o) { o.x += (r[1] - o.x) * P.f; o.y += (r[2] - o.y) * P.f; o.a = rtLerpAng(o.a, r[3], P.f); } }); ball.x += (P.b.b[0] - ball.x) * P.f; ball.y += (P.b.b[1] - ball.y) * P.f; }
+  var W = M.W, H = M.H, GW = M.GW, PR = M.PR, BR = M.BR, s = Math.min((w - 12) / W, (h - 44) / (H + 100)), tx = (w - W * s) / 2, ty = 38 + 50 * s;
+  var flip = BT.flip, me = ps[M.me];
+  BT.lastP = {b: [ball.x, ball.y], me: me ? [me.x, me.y] : [W / 2, H / 2]};
+  var scr = function (x, y) { return flip ? [tx + (W - x) * s, ty + (H - y) * s] : [tx + x * s, ty + y * s]; };
+  if (flip) c.setTransform(-dpr * s, 0, 0, -dpr * s, dpr * (tx + W * s), dpr * (ty + H * s)); else c.setTransform(dpr * s, 0, 0, dpr * s, dpr * tx, dpr * ty);
+  var hk = M.style === "hockey"; for (var i = 0; i < 9; i++) { c.fillStyle = hk ? (i % 2 ? "#cde7f5" : "#d9eef9") : (i % 2 ? "#2d7a3e" : "#348a47"); c.fillRect(0, i * H / 9, W, H / 9 + 1); }
+  c.strokeStyle = hk ? "#3d6fd0" : "rgba(255,255,255,.85)"; c.lineWidth = 3; c.strokeRect(0, 0, W, H);
+  c.strokeStyle = hk ? "#e04a4a" : "rgba(255,255,255,.85)"; c.beginPath(); c.moveTo(0, H / 2); c.lineTo(W, H / 2); c.stroke();
+  c.strokeStyle = hk ? "#3d6fd0" : "rgba(255,255,255,.85)"; c.beginPath(); c.arc(W / 2, H / 2, 62, 0, 6.3); c.stroke();
+  if (hk) { c.beginPath(); c.arc(W / 2, 0, GW * 0.62, 0, Math.PI); c.stroke(); c.beginPath(); c.arc(W / 2, H, GW * 0.62, Math.PI, 2 * Math.PI); c.stroke(); }
+  else { c.strokeRect(W / 2 - 130, 0, 260, 110); c.strokeRect(W / 2 - 130, H - 110, 260, 110); c.strokeRect(W / 2 - 60, 0, 120, 44); c.strokeRect(W / 2 - 60, H - 44, 120, 44); }
+  [[-45, 0], [H, H + 45]].forEach(function (g, gi) {
+    c.fillStyle = "rgba(0,0,0,.45)"; c.fillRect(W / 2 - GW / 2, g[0], GW, 45);
+    c.strokeStyle = "rgba(255,255,255,.35)"; c.lineWidth = 1; c.beginPath();
+    for (var x = W / 2 - GW / 2; x <= W / 2 + GW / 2; x += 14) { c.moveTo(x, g[0]); c.lineTo(x, g[1]); }
+    for (var y = g[0]; y <= g[1]; y += 14) { c.moveTo(W / 2 - GW / 2, y); c.lineTo(W / 2 + GW / 2, y); }
+    c.stroke(); c.strokeStyle = "#fff"; c.lineWidth = 4; c.strokeRect(W / 2 - GW / 2, g[0], GW, 45);
+  });
+  var myT = M.team, list = Object.keys(ps).map(function (u) { return ps[u]; });
+  list.forEach(function (p) {
+    var t = M.teams[p.u], ally = t === myT;
+    c.fillStyle = "rgba(0,0,0,.3)"; c.beginPath(); c.ellipse(p.x + 3, p.y + 5, PR, PR * 0.7, 0, 0, 6.3); c.fill();
+    c.fillStyle = ally ? "#4da3ff" : "#ff5c5c"; c.strokeStyle = p.u === M.me ? "#fff" : "rgba(0,0,0,.55)"; c.lineWidth = p.u === M.me ? 4 : 2.5;
+    c.beginPath(); c.arc(p.x, p.y, PR, 0, 6.3); c.fill(); c.stroke();
+    c.fillStyle = "rgba(255,255,255,.3)"; c.beginPath(); c.arc(p.x - 5, p.y - 6, 7, 0, 6.3); c.fill();
+    if (hk) { c.fillStyle = "rgba(0,0,0,.28)"; c.beginPath(); c.arc(p.x, p.y, PR * 0.5, 0, 6.3); c.fill(); } else { c.fillStyle = "#111"; c.beginPath(); c.arc(p.x + Math.cos(p.a) * 12, p.y + Math.sin(p.a) * 12, 4, 0, 6.3); c.fill(); }
+  });
+  c.fillStyle = "rgba(0,0,0,.3)"; c.beginPath(); c.ellipse(ball.x + 3, ball.y + 5, BR, BR * 0.7, 0, 0, 6.3); c.fill();
+  c.fillStyle = hk ? "#222" : "#fff"; c.strokeStyle = hk ? "#777" : "#222"; c.lineWidth = 2; c.beginPath(); c.arc(ball.x, ball.y, BR, 0, 6.3); c.fill(); c.stroke();
+  c.fillStyle = hk ? "#666" : "#222"; c.beginPath(); c.arc(ball.x, ball.y, BR * 0.4, 0, 6.3); c.fill();
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  list.forEach(function (p) { var q = scr(p.x, p.y); btText(c, (M.names[p.u] || "").slice(0, 9), q[0], q[1] - PR * s - 8, 10, p.u === M.me ? "#ffe27a" : "#fff", "center"); });
+  var mine = L.sc[myT], opp = L.sc[1 - myT];
+  c.fillStyle = "rgba(0,0,0,.55)"; btRR(c, w / 2 - 78, 6, 156, 28, 14); c.fill();
+  btText(c, "🔵 " + mine + " : " + opp + " 🔴", w / 2 - 20, 20, 15, "#fff", "center", true);
+  btText(c, (L.ot ? "OT " : "") + rtMMSS(L.lf), w / 2 + 52, 20, 12, L.ot ? "#ffb02e" : "#cfd6e6", "center", true);
+  if (L.ot) btText(c, "⚡ Oltin gol! Birinchi gol yutadi", w / 2, 50, 12, "#ffb02e", "center", true);
+  btJoys(c, w, h, hk ? ["harakat", ""] : ["harakat", "⚽ URISH"]);
+  if (now - BT.goalAt < 2400) { var mt = BT.goalTeam === myT; btText(c, mt ? "⚽ GOL! Ajoyib!" : "⚽ Gol yedingiz", w / 2, h * 0.42, 30, mt ? "#9cf3d4" : "#ff9d9d", "center", true); }
+  else if (L.tm < 0) { btText(c, String(Math.ceil(-L.tm)), w / 2, h * 0.42, 76, "#fff", "center", true); btText(c, "Pastki darvozani himoya qiling, tepadagisiga gol uring!", w / 2, h * 0.42 + 50, 12, "#ffe27a", "center", true); }
+}
+function rRt(v) {
+  if (v.phase === "over") { var hh = rtResult(v); btReset(); return hh; }
+  if (!BT || !BT.rt) return '<div class="c mu pulse" style="padding:60px 0">Yuklanmoqda...</div>';
+  btMount(); return "";
+}
+function rtResult(v) {
+  var R = S.room, res = v.res || [], won = v.win && v.win.indexOf(S.me) >= 0, h = "", me = null;
+  res.forEach(function (r) { if (r[0] === S.me) me = r; });
+  if (v.kind === "snake") {
+    h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (won ? "🏆" : "🐍") + "</div><h3>" + (me ? me[2] + "-o'rin" : "O'yin tugadi") + '</h3><div class="sm">' + (me ? "Uzunlik: " + me[4] + " · ☠️ " + me[3] : "") + "</div></div>";
+    h += '<div class="card"><b>🏅 Natijalar</b>' + res.map(function (r) { return '<div class="pl-row"><b style="width:26px">' + r[2] + "</b>" + av(r[0]) + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b><span>📏 " + r[4] + " · ☠️ " + r[3] + "</span></div>"; }).join("") + "</div>";
+    return h + endBar();
+  }
+  if (v.kind === "bomber") {
+    h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (v.draw ? "🤝" : won ? "🏆" : "💥") + "</div><h3>" + (v.draw ? "Durang!" : won ? "Siz yutdingiz!" : "Yutqazdingiz") + "</h3></div>";
+    h += '<div class="card"><b>🏅 Natijalar</b>' + res.map(function (r) { return '<div class="pl-row"><b style="width:26px">' + r[2] + "</b>" + av(r[0]) + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b></div>"; }).join("") + "</div>";
+    return h + endBar();
+  }
+  if (BT && BT.kind === "race" || v.kind === "race") {
+    h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (won ? "🏆" : "🏁") + "</div><h3>" + (me ? me[2] + "-o'rin" : "Poyga tugadi") + '</h3><div class="sm">' + (me && me[3] > 0 ? "⏱ " + rtMMSS(me[3]) : "Marraga yetmadingiz") + "</div></div>";
+    h += '<div class="card"><b>🏅 Natijalar</b>' + res.map(function (r) { return '<div class="pl-row"><b style="width:26px">' + r[2] + "</b>" + av(r[0]) + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b><span>" + (r[3] > 0 ? "⏱ " + rtMMSS(r[3]) : "—") + "</span></div>"; }).join("") + "</div>";
+    return h + endBar();
+  }
+  var sc = v.sc || [0, 0], myT = me ? me[4] : 0;
+  h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (v.draw ? "🤝" : won ? "🏆" : "😔") + "</div><h3>" + (v.draw ? "Durang!" : won ? "Jamoangiz yutdi!" : "Bu safar yutqazdingiz") + '</h3><div class="sm" style="font-size:20px;font-weight:900">' + sc[myT] + " : " + sc[1 - myT] + "</div></div>";
+  [myT, 1 - myT].forEach(function (t, i) {
+    h += '<div class="card"><b>' + (i ? "🔴 Raqiblar" : "🔵 Jamoangiz") + "</b>" + res.filter(function (r) { return r[4] === t; }).map(function (r) { return '<div class="pl-row">' + (r[0] > 0 ? av(r[0]) : '<div class="av">🤖</div>') + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b><span>⚽ " + r[3] + "</span></div>"; }).join("") + "</div>";
+  });
+  return h + endBar();
+}
+function ctfResult(v) {
+  var res = v.res || [], won = v.win && v.win.indexOf(S.me) >= 0, T = BT && BT.map && BT.map.team, myT = T ? T[S.me] : 0, sc = v.sc || [0, 0], h = "";
+  h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (v.draw ? "🤝" : won ? "🏆" : "😔") + "</div><h3>" + (v.draw ? "Durang!" : won ? "Jamoangiz yutdi!" : "Bu safar yutqazdingiz") + '</h3><div class="sm" style="font-size:20px;font-weight:900">🚩 ' + sc[myT] + " : " + sc[1 - myT] + "</div></div>";
+  [myT, 1 - myT].forEach(function (t, i) {
+    h += '<div class="card"><b>' + (i ? "🔴 Raqiblar" : "🟢 Jamoangiz") + "</b>" + res.filter(function (r) { return r[4] === t; }).map(function (r) { return '<div class="pl-row">' + av(r[0]) + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b><span>☠️ " + r[3] + "</span></div>"; }).join("") + "</div>";
+  });
+  return h + endBar();
+}
+
+// ================= VIKTORINA-TURNIR =================
+function rCup(v) {
+  var h = '<div class="c">' + (v.phase === "q" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + Math.min(v.i, v.n) + "/" + v.n + "-savol</span></div>";
+  var rank = v.p.slice().sort(function (a, b) { return (v.sc[b] || 0) - (v.sc[a] || 0); });
+  if (v.phase === "over") {
+    h += '<div class="role win c pop"><div class="big">🏆</div><h3>' + esc(pname(rank[0])) + " g'olib!</h3><div class=\"sm\">" + (v.sc[rank[0]] || 0) + " ball</div></div>";
+    h += '<div class="card"><b>🏅 Turnir jadvali</b>' + rank.map(function (u, i) { return '<div class="pl-row"><b style="width:24px">' + (i + 1) + "</b>" + av(u) + '<b style="flex:1">' + esc(pname(u)) + (u === S.me ? " (siz)" : "") + '</b><span class="mu sm">' + ((v.hits && v.hits[u]) || 0) + "/" + v.n + " ✓</span><b>" + (v.sc[u] || 0) + "</b></div>"; }).join("") + "</div>";
+    return h + endBar();
+  }
+  h += '<div class="cup-cat">' + esc(v.cat) + '</div><div class="td-task">' + esc(v.q) + "</div>";
+  h += '<div class="cup-o">' + v.opts.map(function (o, k) {
+    var cls = "";
+    if (v.phase === "show") cls = k === v.ans ? " ok" : (v.mine === k ? " bad" : " dim"); else if (v.mine === k) cls = " sel";
+    var who = v.phase === "show" ? Object.keys(v.pk || {}).filter(function (u) { return v.pk[u] === k; }).map(function (u) { return '<i style="background:' + colorOf(+u) + '">' + esc(pname(+u).charAt(0)) + "</i>"; }).join("") : "";
+    return '<button class="cup-b' + cls + '" data-a="cp_ans" data-k="' + k + '"' + (v.phase !== "q" || v.mine != null ? " disabled" : "") + "><span>" + esc(o) + '</span><em>' + who + "</em></button>";
+  }).join("") + "</div>";
+  if (v.phase === "q") h += '<div class="hint">' + (v.mine != null ? "✅ Javob qabul qilindi. Kutilmoqda: " + (v.p.length - v.done.length) + " kishi" : "Tez javob bering — tezlik qo'shimcha ball beradi!") + "</div>";
+  else h += '<div class="banner c">' + (v.gain && v.gain[S.me] ? "🎉 +" + v.gain[S.me] + " ball" : v.mine == null ? "⏱ Vaqt tugadi" : "❌ Noto'g'ri") + "</div>";
+  h += '<div class="score" style="justify-content:center;margin-top:10px">' + rank.map(function (u) { return '<div class="sc' + (u === S.me ? " me" : "") + '"><span style="width:10px;height:10px;border-radius:50%;background:' + colorOf(u) + '"></span>' + esc(pname(u)) + " · " + (v.sc[u] || 0) + "</div>"; }).join("") + "</div>";
+  return h;
+}
+
+// ================= QOTILNI TOP (DETEKTIV) =================
+function detLog(v) {
+  if (!v.log || !v.log.length) return "";
+  return '<div class="card dl"><b>🗂 So\'roq daftari</b>' + v.log.map(function (l) { return "<div><span class=\"mu\">" + l.r + ".</span> <b>" + esc(pname(l.a)) + "</b> ➜ <b>" + esc(pname(l.t)) + "</b>: " + esc(v.attrs[l.k]) + "? — «<b>" + esc(l.v) + "</b>»</div>"; }).join("") + "</div>";
+}
+function rDet(v) {
+  if (v.phase !== "ask" || v.asked) { S.dtT = null; S.dtK = null; }
+  var h = '<div class="c">' + (v.phase !== "over" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + (v.phase === "clue" ? "Ishora" : v.phase === "vote" ? "Ovoz berish" : v.rd + "/" + v.rounds + "-so'roq") + "</span></div>";
+  var others = v.p.filter(function (u) { return u !== S.me; });
+  if (v.phase === "over") {
+    var won = v.caught ? v.role !== "k" : v.role === "k";
+    h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (v.caught ? "🕵️" : "🔪") + "</div><h3>" + (v.caught ? "Qotil topildi!" : "Qotil qochib qutuldi!") + "</h3><div class=\"sm\">Qotil: <b>" + esc(pname(v.killer)) + "</b></div></div>";
+    h += '<div class="card"><b>📋 Hamma ma\'lumotlar</b>' + v.p.map(function (u) { var a = v.all[u]; return '<div class="pl-row">' + av(u) + '<div style="flex:1"><b>' + esc(pname(u)) + (u === v.killer ? " 🔪" : "") + '</b><div class="mu sm">' + Object.keys(a).map(function (k) { return a[k]; }).join(" · ") + '</div></div><span class="mu sm">🗳 ' + ((v.counts && v.counts[u]) || 0) + "</span></div>"; }).join("") + "</div>";
+    return h + detLog(v) + endBar();
+  }
+  h += '<div class="card" style="margin-top:6px"><b>🔎 Ish</b><div class="sm" style="margin-top:4px">' + esc(v.case) + "</div></div>";
+  if (v.role === "k") h += '<div class="role c" style="background:rgba(255,92,92,.15);border-color:#ff5c5c;padding:14px"><b>🔪 Siz qotilsiz!</b><div class="sm">So\'ralganda yolg\'on javob berasiz (har safar boshqacha). Ko\'proq gumon uyg\'oting va oxirida o\'zingizdan boshqani aybdor qiling.</div></div>';
+  else if (v.clue) h += '<div class="role c" style="background:rgba(56,214,160,.12);border-color:#38d6a0;padding:14px"><b>🕵️ Sizning ishorangiz</b><div class="sm" style="font-size:16px;margin-top:4px">Qotilning «' + esc(v.attrs[v.clue[0]]) + '»: <b>' + esc(v.clue[1]) + "</b></div></div>";
+  else h += '<div class="role c" style="padding:14px"><b>🕵️ Siz detektivsiz</b><div class="sm">Bu safar ishora yo\'q — savol berib aniqlang.</div></div>';
+  h += '<div class="card"><b>🧾 Sizning ma\'lumotlaringiz</b><div class="sm" style="margin-top:4px">' + Object.keys(v.me).map(function (k) { return esc(v.attrs[k]) + ": <b>" + esc(v.me[k]) + "</b>"; }).join("<br>") + '</div><div class="mu sm" style="margin-top:4px">' + (v.role === "k" ? "Bu sizning haqiqiy ma'lumotlaringiz, lekin so'ralganda yolg'on aytasiz." : "So'ralganda siz haqiqatni aytasiz.") + "</div></div>";
+  if (v.phase === "ask") {
+    var picked = v.asked;
+    h += "<h2>Kimdan nima so'raysiz?</h2>";
+    if (picked) h += '<div class="banner c">✅ Savol yuborildi: <b>' + esc(pname(picked[0])) + "</b> — " + esc(v.attrs[picked[1]]) + "<div class=\"mu sm\">Boshqalarni kuting...</div></div>";
+    else {
+      h += pickGrid(others, S.dtT, {act: "dt_t"});
+      h += '<div class="chips" style="margin-top:8px;flex-wrap:wrap">' + Object.keys(v.attrs).map(function (k) { return '<button class="chip' + (S.dtK === k ? " on" : "") + '" data-a="dt_k" data-k="' + k + '">' + esc(v.attrs[k]) + "</button>"; }).join("") + "</div>";
+      h += '<button class="btn" style="margin-top:10px" data-a="dt_ask"' + (S.dtT && S.dtK ? "" : " disabled") + ">❓ So'rash</button>";
+    }
+    h += '<div class="hint">💡 Bitta odamdan bir xil narsani ikki marta so\'rang — qotil har safar boshqacha yolg\'on aytadi.</div>';
+  } else if (v.phase === "show") h += '<div class="banner c">So\'roq natijalari daftarda ↓ Keyingi raund boshlanadi...</div>';
+  else if (v.phase === "vote") {
+    h += "<h2>Qotil kim? Ovoz bering</h2>" + pickGrid(others, v.voted, {act: "dt_v"});
+    h += '<div class="hint">' + (v.voted ? "✅ Ovozingiz qabul qilindi" : "Eng ko'p ovoz olgan odam qotil deb topiladi.") + "</div>";
+  } else h += '<div class="hint">Ishoralaringizni chatda muhokama qiling! (ishorani aynan aytish shart emas — ehtiyot bo\'ling, qotil ham tinglaydi)</div>';
+  return h + detLog(v);
+}
+
+// ================= QAL'A QURAMIZ =================
+var CAS_R = {w: "🪵", s: "🪨", g: "🪙"};
+function casCost(c) { return Object.keys(c).map(function (k) { return c[k] + CAS_R[k]; }).join(" "); }
+function rCas(v) {
+  var h = '<div class="c">' + (v.phase === "turn" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + v.rounds + "/" + v.max + "-raund</span></div>";
+  if (v.phase === "over") h += '<div class="role win c pop"><div class="big">🏰</div><h3>' + esc(pname(v.winner)) + " g'olib!</h3><div class=\"sm\">" + v.built[v.winner] + "/" + v.castle.length + " bosqich</div></div>";
+  else {
+    h += '<div class="hint">' + (v.turn === S.me ? "👉 Sizning navbatingiz!" : "⏳ " + esc(pname(v.turn)) + " o'ylayapti...") + "</div>";
+    if (v.ev) h += '<div class="banner c" style="padding:8px">' + esc(v.ev) + "</div>";
+  }
+  var mine = v.turn === S.me && !v.did && v.phase === "turn";
+  h += v.p.map(function (u) {
+    var R = v.res[u], b = v.built[u];
+    return '<div class="card cas' + (u === v.turn ? " cur" : "") + '"><div style="display:flex;align-items:center;gap:10px">' + av(u) + '<b style="flex:1">' + esc(pname(u)) + (u === S.me ? " (siz)" : "") + '</b><span class="sm">' + R.w + "🪵 " + R.s + "🪨 " + R.g + "🪙</span></div>" +
+      '<div class="cas-b">' + v.castle.map(function (st, i) { return '<div class="' + (i < b ? "on" : i === b ? "nx" : "") + '"><span>' + (i < b ? "✔" : i + 1) + "</span><small>" + esc(st[0]) + "</small></div>"; }).join("") + "</div>" +
+      (mine && u !== S.me ? '<div style="display:flex;gap:8px;margin-top:8px"><button class="chip" data-a="cs_steal" data-u="' + u + '"' + (v.res[S.me].g < 1 ? " disabled" : "") + '>🥷 O\'g\'irlash (1🪙)</button><button class="chip" data-a="cs_wreck" data-u="' + u + '"' + (v.res[S.me].g < 3 || b < 2 ? " disabled" : "") + ">💥 Buzish (3🪙)</button></div>" : "") + "</div>";
+  }).join("");
+  if (mine) {
+    var R2 = v.res[S.me], b2 = v.built[S.me], nxt = v.castle[b2], can = nxt && Object.keys(nxt[1]).every(function (k) { return R2[k] >= nxt[1][k]; });
+    h += '<div class="card"><b>⛏ Resurs yig\'ish</b> <span class="mu sm">(+2 tanlangan, +1 tasodifiy)</span><div style="display:flex;gap:8px;margin-top:8px">' + ["w", "s", "g"].map(function (k) { return '<button class="btn sec" data-a="cs_col" data-r="' + k + '">' + CAS_R[k] + "</button>"; }).join("") + "</div></div>";
+    if (nxt) h += '<button class="btn" style="margin:8px 0"' + (can ? "" : " disabled") + ' data-a="cs_build">🏗 Qurish: ' + esc(nxt[0]) + " (" + casCost(nxt[1]) + ")</button>";
+    h += '<div class="card"><b>🔁 Almashtirish</b> <span class="mu sm">(2 → 1)</span><div class="chips" style="margin-top:8px">' + ["w", "s", "g"].map(function (f) { return ["w", "s", "g"].filter(function (t) { return t !== f; }).map(function (t) { return '<button class="chip" data-a="cs_trade" data-f="' + f + '" data-t="' + t + '"' + (R2[f] < 2 ? " disabled" : "") + ">2" + CAS_R[f] + "→1" + CAS_R[t] + "</button>"; }).join(""); }).join("") + "</div></div>";
+  }
+  if (v.log && v.log.length) h += '<div class="card dl"><b>📜 Voqealar</b>' + v.log.slice().reverse().map(function (t) { return "<div>" + esc(t) + "</div>"; }).join("") + "</div>";
+  return v.phase === "over" ? h + endBar() : h;
+}
+
+// ================= ZOMBI HIMOYASI: chizish =================
+function btZom(c, m, now) {
+  BT.zm = BT.zm || {};
+  var seen = {}, zb = m.zb || [];
+  zb.forEach(function (z) {
+    var o = BT.zm[z[0]]; seen[z[0]] = 1;
+    if (!o) o = BT.zm[z[0]] = {x: z[1], y: z[2], a: z[5]}; else { o.x += (z[1] - o.x) * 0.3; o.y += (z[2] - o.y) * 0.3; o.a = z[5]; }
+  });
+  Object.keys(BT.zm).forEach(function (k) { if (!seen[k]) delete BT.zm[k]; });
+  (m.tr || []).forEach(function (t) {
+    var k = t[0], x = t[1], y = t[2];
+    if (k === "m") {
+      c.fillStyle = "rgba(0,0,0,.35)"; c.beginPath(); c.arc(x + 2, y + 3, 11, 0, 6.3); c.fill();
+      c.fillStyle = "#4a4f5c"; c.beginPath(); c.arc(x, y, 10, 0, 6.3); c.fill();
+      c.fillStyle = Math.floor(now / 350) % 2 ? "#ff3b3b" : "#7a1c1c"; c.beginPath(); c.arc(x, y, 4, 0, 6.3); c.fill();
+    } else {
+      var ang = 0, bd = 1e9;
+      zb.forEach(function (z) { var d = (z[1] - x) * (z[1] - x) + (z[2] - y) * (z[2] - y); if (d < bd && d < 340 * 340) { bd = d; ang = Math.atan2(z[2] - y, z[1] - x); } });
+      c.fillStyle = "rgba(0,0,0,.35)"; c.fillRect(x - 13, y - 10, 28, 28);
+      c.fillStyle = "#59606e"; btRR(c, x - 15, y - 15, 30, 30, 6); c.fill(); c.strokeStyle = "#2b2f3a"; c.lineWidth = 2; c.stroke();
+      c.save(); c.translate(x, y); c.rotate(ang); c.fillStyle = "#222"; c.fillRect(0, -4, 24, 8); c.fillStyle = "#38d6a0"; c.beginPath(); c.arc(0, 0, 7, 0, 6.3); c.fill(); c.restore();
+      c.fillStyle = "rgba(0,0,0,.6)"; c.fillRect(x - 15, y - 24, 30, 4); c.fillStyle = "#38d6a0"; c.fillRect(x - 14, y - 23, 28 * Math.max(0, t[3]) / 120, 2);
+    }
+  });
+  zb.forEach(function (z) {
+    var o = BT.zm[z[0]], t = z[3], r = t === 2 ? 21 : t === 1 ? 12 : 15;
+    c.fillStyle = "rgba(0,0,0,.3)"; c.beginPath(); c.ellipse(o.x + 3, o.y + 5, r, r * 0.7, 0, 0, 6.3); c.fill();
+    c.save(); c.translate(o.x, o.y); c.rotate(o.a);
+    c.fillStyle = t === 2 ? "#3f6e34" : t === 1 ? "#b9d43a" : "#6bbf59"; c.strokeStyle = "rgba(0,0,0,.55)"; c.lineWidth = 2.5;
+    c.beginPath(); c.arc(0, 0, r, 0, 6.3); c.fill(); c.stroke();
+    c.fillStyle = c.fillStyle; var sw = Math.sin(now / 120 + z[0]) * 3;
+    c.fillStyle = t === 2 ? "#356129" : t === 1 ? "#a3bd2e" : "#58a647";
+    c.beginPath(); c.arc(r * 0.8, -r * 0.7 + sw, r * 0.32, 0, 6.3); c.fill(); c.beginPath(); c.arc(r * 0.8, r * 0.7 - sw, r * 0.32, 0, 6.3); c.fill();
+    c.fillStyle = "#ff3030"; c.beginPath(); c.arc(r * 0.45, -r * 0.3, 2.2, 0, 6.3); c.fill(); c.beginPath(); c.arc(r * 0.45, r * 0.3, 2.2, 0, 6.3); c.fill();
+    c.restore();
+    if (z[4] < 100) { c.fillStyle = "rgba(0,0,0,.6)"; c.fillRect(o.x - 14, o.y - r - 9, 28, 4); c.fillStyle = "#ff5c5c"; c.fillRect(o.x - 13, o.y - r - 8, 26 * z[4] / 100, 2); }
+  });
+  BT.fx = (BT.fx || []).filter(function (f) { return now - f.t < 450; });
+  BT.fx.forEach(function (f) {
+    var age = now - f.t;
+    if (f.k === "t") { if (age < 110) { c.strokeStyle = "rgba(255,230,120," + (1 - age / 110) + ")"; c.lineWidth = 2.5; c.beginPath(); c.moveTo(f.x1, f.y1); c.lineTo(f.x2, f.y2); c.stroke(); } }
+    else { var k = age / 450; c.fillStyle = "rgba(255,140,40," + (0.55 * (1 - k)).toFixed(3) + ")"; c.beginPath(); c.arc(f.x, f.y, 85 * Math.min(1, k * 2.2), 0, 6.3); c.fill(); }
+  });
+}
+function zomResult(v) {
+  var res = v.res || [], won = v.victory, h = "";
+  h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (won ? "🏆" : "💀") + "</div><h3>" + (won ? "G'alaba! Hamma to'lqinlarni o'tdingiz" : v.wave + "-to'lqinda yengildingiz") + '</h3><div class="sm">Birga o\'ynash — kuch!</div></div>';
+  h += '<div class="card"><b>🧟 Zombilar ro\'yxati</b>' + res.map(function (r) { return '<div class="pl-row">' + av(r[0]) + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b><span>🧟 " + r[3] + "</span></div>"; }).join("") + "</div>";
+  return h + endBar();
+}
+
+// ================= ILON =================
+function snInput() {
+  var I = BT.inp, j = BT.joyL, a = I.a, K = BT.keys;
+  if (!BT.snInit && BT.lastSn) { a = BT.lastSn.a; BT.snInit = 1; }
+  if (j) { var dx = j.x - j.ox, dy = j.y - j.oy; if (Math.hypot(dx, dy) > 8) a = Math.atan2(dy, dx); }
+  var kx = (K.KeyD || K.ArrowRight ? 1 : 0) - (K.KeyA || K.ArrowLeft ? 1 : 0), ky = (K.KeyS || K.ArrowDown ? 1 : 0) - (K.KeyW || K.ArrowUp ? 1 : 0);
+  if (kx || ky) a = Math.atan2(ky, kx);
+  if (BT.mouse && !BT.joyL) a = Math.atan2(BT.mouse.y - BT.ch / 2, BT.mouse.x - BT.cw / 2);
+  I.x = 0; I.y = 0; I.a = Math.round(a * 100) / 100; I.f = (BT.joyR || K.Space || BT.mfire) ? 1 : 0;
+}
+function snDraw(now) {
+  var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, P = rtPair(), M = BT.map;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#0e1220"; c.fillRect(0, 0, w, h);
+  if (!P) { btText(c, "Ilonlar yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
+  var L = P.last, sn = {};
+  P.a.ss.forEach(function (r) { sn[r[0]] = {u: r[0], x: r[1], y: r[2], a: r[3], bo: r[4], len: r[5], pts: r[6]}; });
+  if (P.b) P.b.ss.forEach(function (r) {
+    var o = sn[r[0]]; if (!o) { sn[r[0]] = {u: r[0], x: r[1], y: r[2], a: r[3], bo: r[4], len: r[5], pts: r[6]}; return; }
+    o.x += (r[1] - o.x) * P.f; o.y += (r[2] - o.y) * P.f; o.a = rtLerpAng(o.a, r[3], P.f); o.bo = r[4]; o.len = r[5];
+    var np = r[6], op = o.pts, out = [];
+    for (var i = 0; i < np.length; i++) out.push(i < op.length ? op[i] + (np[i] - op[i]) * P.f : np[i]);
+    o.pts = out;
+  });
+  var me = sn[M.me]; if (me) BT.lastSn = {a: me.a};
+  var alive = L.me[0];
+  if (me) { if (BT.ox == null) { BT.ox = me.x; BT.oy = me.y; } else { BT.ox += (me.x - BT.ox) * 0.35; BT.oy += (me.y - BT.oy) * 0.35; } }
+  var cx = BT.ox == null ? M.W / 2 : BT.ox, cy = BT.oy == null ? M.W / 2 : BT.oy;
+  var sc = Math.max(0.55, Math.min(1.1, Math.min(w, h) / 640)) * (me ? Math.max(0.7, 1 - me.len / 600) : 1);
+  c.setTransform(dpr * sc, 0, 0, dpr * sc, dpr * (w / 2 - cx * sc), dpr * (h / 2 - cy * sc));
+  c.fillStyle = "#141a2e"; c.fillRect(0, 0, M.W, M.W);
+  c.strokeStyle = "rgba(255,255,255,.05)"; c.lineWidth = 1; c.beginPath();
+  var x0 = Math.max(0, cx - w / 2 / sc - 60), x1 = Math.min(M.W, cx + w / 2 / sc + 60), y0 = Math.max(0, cy - h / 2 / sc - 60), y1 = Math.min(M.W, cy + h / 2 / sc + 60);
+  for (var gx = Math.floor(x0 / 90) * 90; gx <= x1; gx += 90) { c.moveTo(gx, y0); c.lineTo(gx, y1); }
+  for (var gy = Math.floor(y0 / 90) * 90; gy <= y1; gy += 90) { c.moveTo(x0, gy); c.lineTo(x1, gy); }
+  c.stroke();
+  c.strokeStyle = "#ff5c5c"; c.lineWidth = 8; c.strokeRect(0, 0, M.W, M.W);
+  L.fd.forEach(function (f) {
+    var r = f[2] >= 3 ? 8 : f[2] === 2 ? 6 : 4.5, hue = (f[0] * 7 + f[1] * 13) % 360;
+    c.fillStyle = "hsla(" + hue + ",90%,60%,.25)"; c.beginPath(); c.arc(f[0], f[1], r * 2, 0, 6.3); c.fill();
+    c.fillStyle = "hsl(" + hue + ",90%,62%)"; c.beginPath(); c.arc(f[0], f[1], r, 0, 6.3); c.fill();
+  });
+  var arr = Object.keys(sn).map(function (k) { return sn[k]; }).sort(function (a, b) { return (a.u === M.me) - (b.u === M.me); });
+  arr.forEach(function (s) {
+    var col = colorOf(s.u), rad = 7 + Math.min(9, s.len / 18);
+    if (s.bo) { c.shadowColor = col; c.shadowBlur = 18; }
+    for (var i = s.pts.length - 2; i >= 0; i -= 2) { c.fillStyle = col; c.globalAlpha = (i / 2) % 2 ? 0.88 : 1; c.beginPath(); c.arc(s.pts[i], s.pts[i + 1], rad, 0, 6.3); c.fill(); }
+    c.globalAlpha = 1;
+    c.fillStyle = col; c.beginPath(); c.arc(s.x, s.y, rad + 1.5, 0, 6.3); c.fill();
+    c.shadowBlur = 0;
+    var ex = Math.cos(s.a), ey = Math.sin(s.a), px = -ey, py = ex;
+    [-1, 1].forEach(function (sd) { var ex1 = s.x + ex * rad * 0.45 + px * rad * 0.55 * sd, ey1 = s.y + ey * rad * 0.45 + py * rad * 0.55 * sd; c.fillStyle = "#fff"; c.beginPath(); c.arc(ex1, ey1, rad * 0.34, 0, 6.3); c.fill(); c.fillStyle = "#111"; c.beginPath(); c.arc(ex1 + ex * 1.6, ey1 + ey * 1.6, rad * 0.17, 0, 6.3); c.fill(); });
+  });
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  arr.forEach(function (s) { if (s.u === M.me) return; btText(c, (M.names[s.u] || "").slice(0, 10), w / 2 + (s.x - cx) * sc, h / 2 + (s.y - cy) * sc - (14 + Math.min(9, s.len / 18)) * sc - 4, 11, "#fff", "center"); });
+  btText(c, "🐍 " + L.me[3] + "   ☠️ " + L.me[2], 14, 22, 14, "#fff", "left", true);
+  btText(c, rtMMSS(L.lf), w / 2, 22, 14, "#cfd6e6", "center", true);
+  L.top.forEach(function (t, i) { btText(c, (i + 1) + ". " + (M.names[t[0]] || "").slice(0, 8) + " " + t[1], w - 10, 22 + i * 15, 11, t[0] === M.me ? "#ffe27a" : "#fff", "right", t[0] === M.me); });
+  var fy = 120; BT.feed = BT.feed.filter(function (f) { return now - f.t < 5000; });
+  BT.feed.forEach(function (f) { btText(c, f.x, w - 10, fy, 10, "#fff", "right"); fy += 14; });
+  if (!alive) btText(c, "💀 Tirilish: " + Math.ceil(L.me[1]) + " s", w / 2, h * 0.4, 26, "#ff9d9d", "center", true);
+  btJoys(c, w, h, ["yo'nalish", "⚡ BOOST"]);
+  if (L.tm < 0) { btText(c, String(Math.ceil(-L.tm)), w / 2, h * 0.38, 70, "#fff", "center", true); btText(c, "Ovqat yeng, boshqalarga urilmang!", w / 2, h * 0.38 + 50, 14, "#ffe27a", "center", true); }
+}
+function snOnEv(m, now) { (m.ev || []).forEach(function (e) { if (e[0] === "k") { BT.feed.push({t: now, x: (e[1] ? e[1] + " ➜ " : "☠️ ") + e[2]}); if (BT.feed.length > 5) BT.feed.shift(); } }); }
+
+// ================= BOMBERMAN =================
+function bmDraw(now) {
+  var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, P = rtPair(), M = BT.map;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#10151f"; c.fillRect(0, 0, w, h);
+  if (!P) { btText(c, "Labirint yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
+  var L = P.last, C = M.C, R = M.R, cs = Math.min((w - 8) / C, (h - 150) / R), ox = (w - C * cs) / 2, oy = 44;
+  var g = P.a.g;
+  for (var y = 0; y < R; y++) for (var x = 0; x < C; x++) {
+    var t = g.charAt(y * C + x), px = ox + x * cs, py = oy + y * cs;
+    if (t === "1") { c.fillStyle = "#3a4258"; c.fillRect(px, py, cs, cs); c.fillStyle = "#4b5470"; c.fillRect(px + 2, py + 2, cs - 4, cs - 6); }
+    else { c.fillStyle = (x + y) % 2 ? "#1f4d2c" : "#256034"; c.fillRect(px, py, cs, cs); if (t === "2") { c.fillStyle = "#8a5a2b"; c.fillRect(px + 2, py + 2, cs - 4, cs - 4); c.strokeStyle = "#5a3a18"; c.lineWidth = 2; c.strokeRect(px + 4, py + 4, cs - 8, cs - 8); c.beginPath(); c.moveTo(px + 4, py + 4); c.lineTo(px + cs - 4, py + cs - 4); c.moveTo(px + cs - 4, py + 4); c.lineTo(px + 4, py + cs - 4); c.stroke(); } }
+  }
+  c.textAlign = "center"; c.textBaseline = "middle"; c.font = Math.floor(cs * 0.62) + "px sans-serif";
+  P.a.pu.forEach(function (p) { c.fillStyle = "#fff"; c.fillText(p[2] === "r" ? "💥" : p[2] === "b" ? "💣" : "⚡", ox + (p[0] + 0.5) * cs, oy + (p[1] + 0.55) * cs); });
+  P.a.bm.forEach(function (b) { var k = 1 + Math.sin(now / 90) * 0.08; c.fillStyle = "#111"; c.beginPath(); c.arc(ox + (b[0] + 0.5) * cs, oy + (b[1] + 0.55) * cs, cs * 0.36 * k, 0, 6.3); c.fill(); c.fillStyle = b[2] < 0.8 && Math.floor(now / 90) % 2 ? "#ff4040" : "#ffb02e"; c.beginPath(); c.arc(ox + (b[0] + 0.68) * cs, oy + (b[1] + 0.25) * cs, cs * 0.09, 0, 6.3); c.fill(); });
+  var ps = {};
+  P.a.ps.forEach(function (r) { ps[r[0]] = {u: r[0], x: r[1], y: r[2], al: r[3], nb: r[4], rg: r[5]}; });
+  if (P.b) P.b.ps.forEach(function (r) { var o = ps[r[0]]; if (o) { o.x += (r[1] - o.x) * Math.min(1, P.f * 1.2); o.y += (r[2] - o.y) * Math.min(1, P.f * 1.2); o.al = r[3]; o.nb = r[4]; o.rg = r[5]; } });
+  P.a.fl.forEach(function (f) { c.fillStyle = "rgba(255,140,30,.9)"; c.fillRect(ox + f[0] * cs + 2, oy + f[1] * cs + 2, cs - 4, cs - 4); c.fillStyle = "rgba(255,230,120,.9)"; c.fillRect(ox + f[0] * cs + cs * 0.28, oy + f[1] * cs + cs * 0.28, cs * 0.44, cs * 0.44); });
+  Object.keys(ps).map(function (k) { return ps[k]; }).forEach(function (p) {
+    var X = ox + (p.x + 0.5) * cs, Y = oy + (p.y + 0.55) * cs;
+    if (!p.al) { c.globalAlpha = 0.5; c.font = Math.floor(cs * 0.7) + "px sans-serif"; c.fillText("💀", X, Y); c.globalAlpha = 1; return; }
+    c.fillStyle = "rgba(0,0,0,.3)"; c.beginPath(); c.ellipse(X + 2, Y + cs * 0.3, cs * 0.3, cs * 0.14, 0, 0, 6.3); c.fill();
+    c.fillStyle = colorOf(p.u); c.strokeStyle = p.u === M.me ? "#fff" : "rgba(0,0,0,.6)"; c.lineWidth = p.u === M.me ? 3 : 2; c.beginPath(); c.arc(X, Y, cs * 0.36, 0, 6.3); c.fill(); c.stroke();
+    c.fillStyle = "#fff"; c.beginPath(); c.arc(X - cs * 0.12, Y - cs * 0.05, cs * 0.09, 0, 6.3); c.arc(X + cs * 0.12, Y - cs * 0.05, cs * 0.09, 0, 6.3); c.fill();
+    c.fillStyle = "#111"; c.beginPath(); c.arc(X - cs * 0.12, Y - cs * 0.04, cs * 0.045, 0, 6.3); c.arc(X + cs * 0.12, Y - cs * 0.04, cs * 0.045, 0, 6.3); c.fill();
+  });
+  var me = ps[M.me];
+  btText(c, "⏱ " + rtMMSS(L.lf), 14, 22, 14, "#cfd6e6", "left", true);
+  var xx = w - 10; Object.keys(ps).forEach(function (k) { var p = ps[k]; btText(c, (p.al ? "" : "💀 ") + (M.names[p.u] || "").slice(0, 7), xx, 14 + Object.keys(ps).indexOf(k) * 14, 10, p.u === M.me ? "#ffe27a" : p.al ? "#fff" : "#8f9bb3", "right", p.u === M.me); });
+  if (me) btText(c, "💣 " + me.nb + "   💥 " + me.rg, w / 2, 22, 13, "#fff", "center", true);
+  btJoys(c, w, h, ["yurish", "💣 BOMBA"]);
+  if (L.tm < 0) { btText(c, String(Math.ceil(-L.tm)), w / 2, h * 0.45, 70, "#fff", "center", true); }
+  else if (me && !me.al) btText(c, "💀 Yutqazdingiz — kuzating", w / 2, h - 20, 13, "#ff9d9d", "center", true);
+}
+function bmInput() {
+  var I = BT.inp, mx = 0, my = 0, j = BT.joyL, K = BT.keys;
+  if (j) { var dx = j.x - j.ox, dy = j.y - j.oy, l = Math.hypot(dx, dy); if (l > 10) { mx = dx / l; my = dy / l; } }
+  if (K.KeyA || K.ArrowLeft) mx = -1; if (K.KeyD || K.ArrowRight) mx = 1; if (K.KeyW || K.ArrowUp) my = -1; if (K.KeyS || K.ArrowDown) my = 1;
+  I.x = Math.round(mx * 100) / 100; I.y = Math.round(my * 100) / 100; I.a = 0; I.f = (BT.joyR || K.Space) ? 1 : 0;
+}
+
+// ================= 6 TA YANGI O'YIN: Xotira, Rasm-top, Krossvord, Poker, Monopoliya, Josus =================
+function rankBy(v, map) { return v.p.slice().sort(function (a, b) { return ((map || {})[b] || 0) - ((map || {})[a] || 0); }); }
+function chipsRow(v, map, mark) {
+  return '<div class="score" style="flex-wrap:wrap;justify-content:center">' + rankBy(v, map).map(function (u) {
+    return '<div class="sc' + (u === S.me ? " me" : "") + '"><span style="width:10px;height:10px;border-radius:50%;background:' + colorOf(u) + '"></span>' + esc(pname(u)) + " · " + ((map || {})[u] || 0) + (mark && mark(u) ? " " + mark(u) : "") + "</div>";
+  }).join("") + "</div>";
+}
+function simpleOver(v, map, emoji, unit, winners, noEnd) {
+  var rank = rankBy(v, map), top = rank.length ? (map[rank[0]] || 0) : 0;
+  var w = winners || rank.filter(function (u) { return (map[u] || 0) === top; });
+  var h = '<div class="role win c pop"><div class="big">' + emoji + "</div><h3>" + (w.length > 1 ? "Durang: " + w.map(function (u) { return esc(pname(u)); }).join(", ") : esc(pname(w[0])) + " g'olib!") + "</h3></div>";
+  h += '<div class="card">' + rank.map(function (u, i) { return '<div class="pl-row"><b style="width:24px">' + (i + 1) + "</b>" + av(u) + '<b style="flex:1">' + esc(pname(u)) + (u === S.me ? " (siz)" : "") + "</b><b>" + (map[u] || 0) + (unit || "") + "</b></div>"; }).join("") + "</div>";
+  return h + (noEnd ? "" : endBar());
+}
+
+// ---------- 🧠 Xotira poygasi ----------
+var SM = {iv: 0, v: null};
+function smTick() {
+  var v = SM.v, pads = document.querySelectorAll(".sm-pad");
+  if (!v || v.phase !== "show" || !pads.length) { if (SM.iv && !(v && v.phase === "show")) { clearInterval(SM.iv); SM.iv = 0; } return; }
+  var t = (Date.now() + S.skew) / 1000 - v.t0, i = Math.floor(t / v.step), fr = t - i * v.step, lit = (t >= 0 && i < v.seq.length && fr < v.step * 0.62) ? v.seq[i] : -1;
+  pads.forEach(function (p, k) { p.classList.toggle("lit", k === lit); });
+  var info = $("#smi"); if (info) info.textContent = t < 0 ? "Tayyorlaning..." : "👀 Kuzating: " + Math.min(i + 1, v.seq.length) + "/" + v.seq.length;
+}
+function rSimon(v) {
+  SM.v = v;
+  if (v.phase === "show") { if (!SM.iv) SM.iv = setInterval(smTick, 70); } else if (SM.iv) { clearInterval(SM.iv); SM.iv = 0; }
+  var alive = v.p.filter(function (u) { return v.out.indexOf(u) < 0; }), me = v.out.indexOf(S.me) < 0;
+  var h = '<div class="c">' + (v.phase === "input" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + v.n + "-bosqich (" + v.n + " ta tugma)</span></div>";
+  h += '<div class="score" style="flex-wrap:wrap;justify-content:center">' + v.p.map(function (u) {
+    var o = v.out.indexOf(u) >= 0, d = v.done.indexOf(u) >= 0;
+    return '<div class="sc' + (u === S.me ? " me" : "") + '" style="' + (o ? "opacity:.45;text-decoration:line-through" : "") + '">' + esc(pname(u)) + (o ? " ❌" : d ? " ✅" : "") + "</div>";
+  }).join("") + "</div>";
+  if (v.phase === "over") {
+    var w = v.win || [], won = w.indexOf(S.me) >= 0;
+    h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (won ? "🧠" : "😮") + "</div><h3>" + (w.length > 1 ? "Durang!" : esc(pname(w[0])) + " g'olib!") + '</h3><div class="sm">Eng uzun ketma-ketlik: ' + v.n + " ta</div></div>";
+    return h + endBar();
+  }
+  h += '<div class="hint c" id="smi" style="font-size:16px;margin:12px 0">' + (!me ? "☠️ Siz chiqib ketdingiz — kuzatib turing" : v.phase === "show" ? "👀 Kuzating..." : v.phase === "input" ? (v.done.indexOf(S.me) >= 0 ? "✅ To'g'ri! Boshqalarni kuting..." : "👆 Takrorlang: " + v.pos + "/" + v.n) : "✅ Zo'r! Keyingi bosqich...") + "</div>";
+  h += '<div class="sm-grid">' + [0, 1, 2, 3].map(function (k) { return '<button class="sm-pad sm' + k + '" data-a="sm_tap" data-c="' + k + '"' + (v.phase !== "input" || !me || v.done.indexOf(S.me) >= 0 ? " disabled" : "") + "></button>"; }).join("") + "</div>";
+  h += '<div class="c mu sm" style="margin-top:8px">Tirik qoldi: ' + alive.length + "</div>";
+  return h;
+}
+
+// ---------- 🖼️ Rasm bo'yicha top ----------
+function rReveal(v) {
+  var h = '<div class="c">' + (v.phase === "play" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + Math.min(v.round, v.of) + "/" + v.of + "-rasm</span></div>";
+  if (v.phase === "over") return h + simpleOver(v, v.sc, "🖼️", " ball");
+  var op = v.opener === S.me;
+  h += chipsRow(v, v.sc, function (u) { return u === v.opener ? "👁" : (v.solved || []).indexOf(u) >= 0 ? "✅" : (v.locked || []).indexOf(u) >= 0 ? "❌" : ""; });
+  h += '<div class="c mu sm" style="margin-top:6px">' + (op ? "Siz ochuvchisiz" : "Ochuvchi: <b>" + esc(pname(v.opener)) + "</b>") + "</div>";
+  var show = v.phase === "show";
+  h += '<div class="rv-box"><div class="rv-pic">' + (v.pic ? esc(v.pic) : "❓") + '</div><div class="rv-grid">';
+  for (var i = 0; i < v.tiles; i++) {
+    var open = show || v.rev.indexOf(i) >= 0, can = op && !open && v.phase === "play" && v.rev.length < v.manual;
+    h += '<button class="rv-t' + (open ? " open" : "") + (op && !open ? " mine" : "") + '" ' + (can ? 'data-a="rv_open" data-k="' + i + '"' : "disabled") + "></button>";
+  }
+  h += "</div></div>";
+  if (show) {
+    h += '<div class="banner c"><b>Bu — ' + esc(v.name) + "</b>" + (v.gain && v.gain[S.me] ? '<div class="sm">🎉 +' + v.gain[S.me] + " ball</div>" : "") + "</div>";
+    return h;
+  }
+  if (op) return h + '<div class="banner c">Rasm: <b>' + esc(v.opts[v.ans]) + '</b><div class="sm mu">Katakchalarni bosib oching (' + v.rev.length + "/" + v.manual + "). Tezroq topishsa — sizga ham ball!</div></div>";
+  var done = (v.solved || []).indexOf(S.me) >= 0, lock = (v.locked || []).indexOf(S.me) >= 0;
+  h += '<div class="cup-o">' + v.opts.map(function (o, k) { return '<button class="cup-b" data-a="rv_guess" data-k="' + k + '"' + (done || lock ? " disabled" : "") + "><span>" + esc(o) + "</span></button>"; }).join("") + "</div>";
+  h += '<div class="hint">' + (done ? "✅ To'g'ri topdingiz!" : lock ? "❌ Xato — bu raundda boshqa urinish yo'q" : "Bitta urinish! Ochilgan katakchalar kamayganda to'g'ri javob ko'proq ball beradi.") + "</div>";
+  return h;
+}
+
+// ---------- 🔤 Krossvord-poyga ----------
+function rCross(v) {
+  var h = '<div class="c">' + (v.phase === "play" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· Qolgan so\'zlar: ' + v.left + "</span></div>";
+  var pts = v.sc;
+  if (v.phase === "over") h += simpleOver(v, pts, "🔤", " ball", null, true);
+  else h += chipsRow(v, pts);
+  var cs = Math.max(20, Math.min(34, Math.floor(330 / v.W))), starts = {}, set = {};
+  v.words.forEach(function (w) { starts[w.r + "," + w.c] = (starts[w.r + "," + w.c] ? starts[w.r + "," + w.c] + "/" : "") + w.n; });
+  v.cells.forEach(function (k) { set[k] = 1; });
+  var full = {};
+  if (v.phase === "over") v.words.forEach(function (w) { for (var i = 0; i < w.len; i++) full[(w.r + (w.d === "d" ? i : 0)) + "," + (w.c + (w.d === "a" ? i : 0))] = w.w.charAt(i); });
+  h += '<div class="cr-g" style="grid-template-columns:repeat(' + v.W + "," + cs + "px);font-size:" + Math.round(cs * 0.55) + 'px">';
+  for (var r = 0; r < v.H; r++) for (var c = 0; c < v.W; c++) {
+    var k = r + "," + c;
+    if (!set[k]) { h += '<div class="cr-e" style="width:' + cs + "px;height:" + cs + 'px"></div>'; continue; }
+    var L = v.L[k] || (v.phase === "over" ? full[k] : ""), got = !!v.L[k];
+    h += '<div class="cr-c' + (got ? " ok" : L ? " rev" : "") + '" style="width:' + cs + "px;height:" + cs + 'px">' + (starts[k] ? "<i>" + starts[k] + "</i>" : "") + esc(L || "") + "</div>";
+  }
+  h += "</div>";
+  if (v.phase === "play") h += '<div class="cin" style="padding:0;margin-top:10px"><input id="crin" data-enter="cr_go" placeholder="So\'zni yozing (masalan: TOSHKENT)" maxlength="16" autocomplete="off" autocapitalize="characters" spellcheck="false"><button data-a="cr_go">➤</button></div><div class="hint">Istalgan so\'zni topsangiz yoziladi — birinchi topgan ball oladi!</div>';
+  h += '<div class="card"><b>📝 Ta\'riflar</b>' + v.words.map(function (w) {
+    return '<div class="cr-cl' + (w.by ? " done" : "") + '"><b>' + w.n + (w.d === "a" ? "→" : "↓") + "</b> " + esc(w.clue) + " <span class=\"mu\">(" + w.len + " harf)</span>" + (w.by ? ' <span class="cr-by">✅ ' + esc(pname(w.by)) + (v.phase === "over" ? "" : "") + "</span>" : (v.phase === "over" ? ' <b>' + esc(w.w) + "</b>" : "")) + "</div>";
+  }).join("") + "</div>";
+  if (v.phase === "over") h += endBar();
+  return h;
+}
+
+// ---------- 🃏 Poker ----------
+var PKS = ["♠", "♥", "♦", "♣"], PKR = {11: "J", 12: "Q", 13: "K", 14: "A"};
+function pkCard(c, cls) {
+  if (c == null) return '<div class="cd tb back' + (cls ? " " + cls : "") + '"></div>';
+  var s = (c / 13) | 0, r = c % 13 + 2, R = PKR[r] || r, red = s === 1 || s === 2;
+  return '<div class="cd tb ' + (red ? "rd" : "bk") + (cls ? " " + cls : "") + '"><span class="cn">' + R + "<b>" + PKS[s] + '</b></span><span class="big">' + PKS[s] + "</span></div>";
+}
+function rPoker(v) {
+  var h = '<div class="c">' + (v.phase === "bet" && v.turn ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + v.hand + "/" + v.of + "-qo'l</span></div>";
+  if (v.phase === "over") return h + simpleOver(v, v.chips, "🃏", " 🪙", v.win);
+  var show = v.phase === "show";
+  h += '<div class="pk-tbl"><div class="pk-pot">🪙 Bank: <b>' + v.pot + "</b></div><div class=\"pk-board\">";
+  for (var i = 0; i < 5; i++) h += v.board[i] != null ? pkCard(v.board[i]) : '<div class="cd tb empty"></div>';
+  h += "</div></div>";
+  if (show && v.res) {
+    h += '<div class="banner c pop">' + v.res.w.map(function (w) { return "🏆 <b>" + esc(pname(w.u)) + "</b> +" + w.amt + (w.h ? " (" + esc(w.h) + ")" : " (hamma yopildi)"); }).join("<br>") + "</div>";
+  }
+  h += '<div class="pk-pl">';
+  v.p.forEach(function (u) {
+    var inh = v.ap.indexOf(u) >= 0, fold = v.folded.indexOf(u) >= 0, all = v.allin.indexOf(u) >= 0, bust = !inh && (v.chips[u] || 0) === 0 || v.gone.indexOf(u) >= 0;
+    var badges = (u === v.dealer ? "<i>D</i>" : "") + (u === v.sb ? "<i>SB</i>" : "") + (u === v.bb ? "<i>BB</i>" : "");
+    var cards = "";
+    if (show && v.reveal && v.reveal[u]) cards = '<div class="pk-hc">' + v.reveal[u].map(function (c) { return pkCard(c); }).join("") + (v.res.hands && v.res.hands[u] ? '<div class="sm">' + esc(v.res.hands[u]) + "</div>" : "") + "</div>";
+    h += '<div class="pk-p' + (u === v.turn ? " turn" : "") + (fold || bust ? " fold" : "") + (u === S.me ? " me" : "") + '">' + av(u) + '<div style="flex:1;min-width:0"><b>' + esc(pname(u)) + "</b> " + badges + '<div class="sm">🪙 ' + (v.chips[u] || 0) + (v.bets[u] ? ' · stavka <b>' + v.bets[u] + "</b>" : "") + (fold ? " · yopdi" : all ? " · ALL-IN" : bust ? " · chiqdi" : "") + "</div></div>" + cards + "</div>";
+  });
+  h += "</div>";
+  if (v.mine) {
+    h += '<div class="c mu sm" style="margin-top:8px">Sizning kartalaringiz</div><div class="pk-me">' + v.mine.map(function (c) { return pkCard(c, "big"); }).join("") + "</div>";
+    if (v.phase === "bet") {
+      var my = v.turn === S.me, tc = v.tocall || 0, folded = v.folded.indexOf(S.me) >= 0;
+      if (folded) h += '<div class="hint">Siz yopdingiz. Qo\'l tugashini kuting...</div>';
+      else if (v.allin.indexOf(S.me) >= 0) h += '<div class="hint">ALL-IN! Natijani kuting...</div>';
+      else if (!my) h += '<div class="hint">Navbat: <b>' + esc(pname(v.turn)) + "</b></div>";
+      else {
+        h += '<div class="pk-act"><button class="btn sec" data-a="pk_b" data-b="fold">🏳️ ' + (tc ? "Yopish" : "Tekshirish") + '</button><button class="btn" data-a="pk_b" data-b="call">' + (tc ? "✅ Tenglash " + Math.min(tc, v.chips[S.me]) : "✔ Check") + "</button></div>";
+        if (v.chips[S.me] > tc) h += '<div class="pk-act"><button class="btn sec" data-a="pk_b" data-b="raise" data-x="' + v.minr + '">⬆ +' + v.minr + '</button><button class="btn sec" data-a="pk_b" data-b="raise" data-x="' + v.minr * 3 + '">⬆ +' + v.minr * 3 + '</button><button class="btn warn" data-a="pk_b" data-b="allin">🔥 ALL-IN</button></div>';
+      }
+    }
+  }
+  return h;
+}
+
+// ---------- 🎲 Monopoliya ----------
+var MN_G = {A: "#7e57c2", B: "#26a69a", C: "#ef5350", D: "#ffa726", E: "#42a5f5", F: "#66bb6a"};
+var MN_IC = {start: "🏁", card: "❓", tax: "🧾", jail: "🚔", free: "🅿️", gojail: "👮"};
+var MN_POS = (function () {
+  var a = [], i;
+  for (i = 0; i < 7; i++) a.push([0, i]);
+  for (i = 1; i < 7; i++) a.push([i, 6]);
+  for (i = 5; i >= 0; i--) a.push([6, i]);
+  for (i = 5; i >= 1; i--) a.push([i, 0]);
+  return a;
+})();
+function rMono(v) {
+  var cur = v.cur === S.me;
+  var h = '<div class="c">' + (v.phase !== "over" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + v.round + "/" + v.of + "-davr</span></div>";
+  if (v.phase === "over") return h + simpleOver(v, v.worth, "🎲", " 🪙", v.win);
+  h += '<div class="mp-b">';
+  v.t.forEach(function (t, i) {
+    var o = v.own[i], p = MN_POS[i], toks = v.p.filter(function (u) { return v.pos[u] === i && v.out.indexOf(u) < 0; });
+    h += '<div class="mp-t' + (t[1] !== "city" ? " spc" : "") + (v.offer === i ? " offer" : "") + '" style="grid-row:' + (p[0] + 1) + ";grid-column:" + (p[1] + 1) + '">';
+    if (t[1] === "city") h += '<div class="mp-s" style="background:' + MN_G[t[3]] + '"></div>';
+    h += '<div class="mp-n">' + (t[1] === "city" ? "" : MN_IC[t[1]] + " ") + esc(t[0].length > 8 ? t[0].slice(0, 7) + "." : t[0]) + "</div>";
+    if (t[1] === "city" || t[1] === "tax") h += '<div class="mp-pr">' + t[2] + "</div>";
+    if (o) h += '<div class="mp-o" style="background:' + colorOf(o[0]) + '">' + (o[1] ? "★".repeat(o[1]) : "") + "</div>";
+    if (toks.length) h += '<div class="mp-k">' + toks.map(function (u) { return '<i style="background:' + colorOf(u) + '">' + esc(pname(u).charAt(0)) + "</i>"; }).join("") + "</div>";
+    h += "</div>";
+  });
+  h += '<div class="mp-c"><div class="mp-turn">' + (cur ? "🎯 <b>Sizning navbatingiz</b>" : "⏳ <b>" + esc(pname(v.cur)) + "</b> yurmoqda") + "</div>";
+  h += '<div class="mp-dice">' + (v.dice ? "🎲 " + v.dice[0] + " + " + v.dice[1] + " = " + (v.dice[0] + v.dice[1]) : "🎲") + "</div>";
+  if (cur) {
+    if (v.phase === "roll") h += '<button class="btn" data-a="mo_roll">🎲 Tashlash' + (v.jail.indexOf(S.me) >= 0 ? " (qamoqdasiz)" : "") + "</button>" + (v.jail.indexOf(S.me) >= 0 && v.cash[S.me] >= 50 ? '<button class="btn sec" data-a="mo_pay">🔓 50 to\'lash</button>' : "");
+    else if (v.phase === "buy") h += '<div class="sm"><b>' + esc(v.t[v.offer][0]) + "</b> — " + v.t[v.offer][2] + '</div><div class="pk-act"><button class="btn" data-a="mo_buy">🏙 Sotib olish</button><button class="btn sec" data-a="mo_skip">Rad etish</button></div>';
+    else if (v.phase === "end") h += '<button class="btn" data-a="mo_end">' + (v.again ? "🎲 Yana tashlash (qo'sh!)" : "✔ Navbatni tugatish") + "</button>";
+  }
+  h += "</div></div>";
+  h += '<div class="mp-log">' + v.log.slice(-4).map(function (l) { return "<div>" + esc(l) + "</div>"; }).join("") + "</div>";
+  h += '<div class="pk-pl">' + v.p.map(function (u) {
+    var out = v.out.indexOf(u) >= 0;
+    return '<div class="pk-p' + (u === v.cur ? " turn" : "") + (out ? " fold" : "") + (u === S.me ? " me" : "") + '">' + av(u) + '<div style="flex:1"><b>' + esc(pname(u)) + '</b><div class="sm">🪙 ' + (v.cash[u] || 0) + (out ? " · bankrot" : v.jail.indexOf(u) >= 0 ? " · 🚔" : "") + "</div></div></div>";
+  }).join("") + "</div>";
+  var mine = Object.keys(v.own).filter(function (t) { return v.own[t][0] === S.me; });
+  if (mine.length) {
+    h += '<div class="card"><b>🏙 Sizning shaharlaringiz</b>' + mine.map(function (t) {
+      var T = v.t[t], lv = v.own[t][1], grp = Object.keys(v.own).filter(function (x) { return v.t[x][3] === T[3] && v.own[x][0] === S.me; }).length, need = v.t.filter(function (x) { return x[3] === T[3]; }).length;
+      var canUp = cur && v.phase === "end" && grp === need && lv < 3 && v.cash[S.me] >= T[2] / 2;
+      return '<div class="pl-row"><span class="mp-dot" style="background:' + MN_G[T[3]] + '"></span><div style="flex:1"><b>' + esc(T[0]) + '</b><div class="mu sm">' + "★".repeat(lv) + (lv ? " · " : "") + (grp === need ? "to'liq guruh (ijara ×2)" : grp + "/" + need + " guruh") + "</div></div>" + (canUp ? '<button class="ib" data-a="mo_up" data-i="' + t + '">⬆ ' + Math.floor(T[2] / 2) + "</button>" : "") + "</div>";
+    }).join("") + "</div>";
+  }
+  return h;
+}
+
+// ---------- 🎭 Josus-aldamchi ----------
+function rImp(v) {
+  var alive = v.alive.indexOf(S.me) >= 0, imp = v.role === "imp";
+  var h = '<div class="c">' + (v.deadline && v.phase !== "play" ? timerHtml(v.deadline) : "") + "</div>";
+  var d = v.prog[0], t = v.prog[1];
+  h += '<div class="im-bar"><div style="width:' + (t ? Math.round(d / t * 100) : 0) + '%"></div><span>🔧 Topshiriqlar: ' + d + "/" + t + "</span></div>";
+  if (v.phase === "over") {
+    var crew = v.side === "crew", won = crew === !imp;
+    h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (crew ? "🛠" : "🎭") + "</div><h3>" + (crew ? "Ekipaj yutdi!" : "Aldamchilar yutdi!") + '</h3><div class="sm">' + esc(v.reason) + "</div></div>";
+    h += '<div class="card"><b>Aldamchilar</b>' + v.imps.map(function (u) { return '<div class="pl-row">' + av(u) + '<b style="flex:1">' + esc(pname(u)) + "</b><span>🎭</span></div>"; }).join("") + "</div>";
+    return h + endBar();
+  }
+  h += '<div class="im-role ' + (imp ? "imp" : "crew") + '">' + (imp ? "🎭 Siz <b>ALDAMCHI</b>siz" + (v.mates.length > 1 ? " · sherik: <b>" + v.mates.filter(function (u) { return u !== S.me; }).map(function (u) { return esc(pname(u)); }).join(", ") + "</b>" : "") : "🛠 Siz <b>ekipaj</b> a'zosisiz") + (alive ? "" : " · 👻 sharpa") + "</div>";
+  if (v.feed && v.feed.length) h += '<div class="mp-log">' + v.feed.slice(-3).map(function (l) { return "<div>" + esc(l) + "</div>"; }).join("") + "</div>";
+  if (v.phase === "play") {
+    h += '<div class="c mu sm">Xonalar (o\'tish ' + "3 soniya)</div><div class=\"im-rooms\">" + v.rooms.map(function (r, i) { return '<button class="im-r' + (i === v.loc ? " on" : "") + '" data-a="im_go" data-r="' + i + '">' + esc(r) + (v.tasks && v.tasks.some(function (x) { return x.r === i && !x.done; }) ? " 🔧" : "") + "</button>"; }).join("") + "</div>";
+    h += '<div class="card"><b>📍 ' + esc(v.rooms[v.loc]) + '</b><div class="im-here">' + v.here.map(function (u) {
+      var k = imp && alive && v.mates.indexOf(u) < 0 && u !== S.me;
+      return '<div class="im-u">' + av(u) + "<span>" + esc(pname(u)) + (u === S.me ? " (siz)" : "") + "</span>" + (k ? '<button class="ib" data-a="im_kill" data-u="' + u + '">🔪</button>' : "") + "</div>";
+    }).join("") + (v.bodies.length ? v.bodies.map(function (u) { return '<div class="im-u dead">💀<span>' + esc(pname(u)) + "</span></div>"; }).join("") : "") + "</div>";
+    if (imp && alive) h += '<div class="sm mu">Qotillik tayyorligi: ' + timerHtml(v.kill) + "</div>";
+    if (v.bodies.length && alive) h += '<button class="btn warn" data-a="im_rep">🚨 Jasadni xabar qilish</button>';
+    if (alive && v.loc === 0 && v.meets > 0) h += '<button class="btn sec" style="margin-top:6px" data-a="im_meet">📢 Favqulodda yig\'ilish</button>';
+    h += "</div>";
+    if (v.tasks) {
+      h += '<div class="card"><b>🔧 Sizning topshiriqlaringiz</b>' + v.tasks.map(function (x) { return '<div class="pl-row"><span>' + (x.done ? "✅" : "⬜") + '</span><b style="flex:1">' + esc(v.rooms[x.r]) + "</b>" + (x.done ? "" : x.r === v.loc ? '<span class="mu sm">shu yerda</span>' : "") + "</div>"; }).join("");
+      if (v.q) h += '<div class="im-q"><div class="td-task" style="font-size:16px">' + esc(v.q.text) + '</div><div class="cup-o">' + v.q.opts.map(function (o, k) { return '<button class="cup-b" data-a="im_ans" data-n="' + v.q.t + '" data-k="' + k + '"><span>' + esc(o) + "</span></button>"; }).join("") + "</div></div>";
+      h += "</div>";
+    } else h += '<div class="hint">Siz topshiriq bajarmaysiz — ekipajga o\'xshab yuring va ularni yo\'q qiling.</div>';
+    return h;
+  }
+  var chat = (v.chat || []).map(function (c) { return '<div class="im-m"><b style="color:' + colorOf(c[0]) + '">' + esc(pname(c[0])) + ":</b> " + esc(c[1]) + "</div>"; }).join("");
+  if (v.phase === "meet") {
+    h += '<div class="banner c">' + (v.body ? "🚨 <b>" + esc(pname(v.caller)) + "</b> jasadni topdi!" : "📢 <b>" + esc(pname(v.caller)) + "</b> favqulodda yig'ilish chaqirdi") + '</div><div class="im-chat">' + (chat || '<div class="mu sm c">Muhokama boshlandi — kim gumonli?</div>') + "</div>";
+    if (alive) h += '<div class="cin" style="padding:0"><input id="imsay" data-enter="im_say" placeholder="Fikringizni yozing..." maxlength="80" autocomplete="off"><button data-a="im_say">➤</button></div><button class="btn sec" style="margin-top:8px" data-a="im_ready"' + (v.ready.indexOf(S.me) >= 0 ? " disabled" : "") + ">🗳 Ovozga o'tish (" + v.ready.length + "/" + v.alive.length + ")</button>";
+    else h += '<div class="hint">👻 Sharpalar muhokamada qatnasha olmaydi.</div>';
+    return h;
+  }
+  if (v.phase === "vote") {
+    h += '<div class="banner c">🗳 <b>Kim aldamchi?</b> Ovoz bering (' + v.voted.length + "/" + v.alive.length + ')</div><div class="im-chat" style="max-height:90px">' + chat + "</div>";
+    if (alive) {
+      h += pickGrid(v.alive, v.mine, {act: "im_vote", off: function () { return v.mine != null; }}) + '<button class="btn sec" style="margin-top:8px" data-a="im_vote" data-u="0"' + (v.mine != null ? " disabled" : "") + ">⏭ O'tkazib yuborish" + (v.mine === 0 ? " ✔" : "") + "</button>";
+    } else h += '<div class="hint">👻 Sharpalar ovoz bera olmaydi.</div>';
+    return h;
+  }
+  h += '<div class="role c pop"><div class="big">' + (v.eject != null ? (v.ejimp ? "🎭" : "😢") : "🤷") + "</div><h3>" + (v.eject != null ? esc(pname(v.eject)) + " chiqarib yuborildi" : "Hech kim chiqarilmadi") + '</h3><div class="sm">' + (v.eject != null ? (v.ejimp ? "U aldamchi edi!" : "U aldamchi emas edi...") : "Ovozlar teng yoki o'tkazib yuborildi") + "</div></div>";
+  return h;
+}
+
 // ---------------- 3D: barmoq bilan egilish ----------------
 document.addEventListener("pointermove", function (e) {
   var t = e.target.closest && e.target.closest(".role"); if (!t) return;
@@ -30703,6 +34870,37 @@ document.addEventListener("click", function (e) {
     case "bt_teamok": send({t: "teamok", u: +d("u")}); break;
     case "bt_teamno": send({t: "teamno"}); break;
     case "bt_unteam": send({t: "unteam"}); break;
+    case "cp_ans": act({a: "ans", k: +d("k")}); break;
+    case "dt_t": S.dtT = +d("u"); render(); break;
+    case "dt_k": S.dtK = d("k"); render(); break;
+    case "dt_ask": if (S.dtT && S.dtK) act({a: "ask", u: S.dtT, k: S.dtK}); break;
+    case "dt_v": act({a: "vote", u: +d("u")}); break;
+    case "cs_col": act({a: "col", r: d("r")}); break;
+    case "cs_build": act({a: "build"}); break;
+    case "cs_trade": act({a: "trade", f: d("f"), t: d("t")}); break;
+    case "cs_steal": act({a: "steal", u: +d("u")}); break;
+    case "cs_wreck": if (confirm("Qal'ani buzasizmi? (3 oltin)")) act({a: "wreck", u: +d("u")}); break;
+    case "zb_m": if (BT) BT.pl = "m"; buzz(); break;
+    case "zb_t": if (BT) BT.pl = "t"; buzz(); break;
+    case "sm_tap": act({a: "tap", c: +d("c")}); buzz && buzz(); break;
+    case "rv_open": act({a: "open", k: +d("k")}); break;
+    case "rv_guess": act({a: "guess", k: +d("k")}); break;
+    case "cr_go": var cr = $("#crin"); if (cr && cr.value.trim()) { act({a: "ans", x: cr.value}); cr.value = ""; } break;
+    case "pk_b": act({a: "bet", b: d("b"), x: +(d("x") || 0)}); break;
+    case "mo_roll": act({a: "roll"}); break;
+    case "mo_pay": act({a: "pay"}); break;
+    case "mo_buy": act({a: "buy"}); break;
+    case "mo_skip": act({a: "skip"}); break;
+    case "mo_end": act({a: "end"}); break;
+    case "mo_up": act({a: "up", i: +d("i")}); break;
+    case "im_go": act({a: "go", r: +d("r")}); break;
+    case "im_kill": act({a: "kill", w: +d("u")}); break;
+    case "im_rep": act({a: "report"}); break;
+    case "im_meet": act({a: "meet"}); break;
+    case "im_ans": act({a: "ans", n: +d("n"), k: +d("k")}); break;
+    case "im_say": var ims = $("#imsay"); if (ims && ims.value.trim()) { act({a: "say", x: ims.value}); ims.value = ""; } break;
+    case "im_ready": act({a: "ready"}); break;
+    case "im_vote": act({a: "vote", w: +d("u")}); break;
     case "bt_pick": if (BT) BT.pk = 1; break;
     case "bt_spec": if (BT) { BT.hide = true; btOverlay(S.view); } break;
     case "bt_next": if (BT) BT.sw = 1; break;
