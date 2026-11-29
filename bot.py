@@ -577,6 +577,51 @@ async def anim_request_middleware(make_request, bot, method):
 
 
 main_bot.session.middleware(anim_request_middleware)
+
+
+_kino_anim_off = {}   # bot tokeni -> shu vaqtgacha (timestamp) animatsiyasiz yuboriladi (egasida Premium yo'q bo'lsa)
+
+
+async def kino_anim_middleware(make_request, bot, method):
+    """Kino (media) botlari xabarlariga animatsiyali emoji qo'shadi: matn/izohdagi saqlangan emojilar -> <tg-emoji>,
+    inline tugma boshidagi emoji -> icon_custom_emoji_id. Telegram rad etsa (bot egasida Premium yo'q),
+    asl xabar yuboriladi va shu bot uchun 10 daqiqa animatsiya o'chib turadi. Menyu (reply) tugmalariga tegilmaydi."""
+    full = None
+    try:
+        tok = getattr(bot, "token", "")
+        info = (data.get("bots") or {}).get(tok) or {}
+        if (anim_active() and not info.get("anim_off")
+                and datetime.now().timestamp() >= _kino_anim_off.get(tok, 0.0)):
+            upd = {}
+            mk = getattr(method, "reply_markup", None)
+            if isinstance(mk, InlineKeyboardMarkup):
+                am = anim_transform_markup(mk)
+                if am is not None:
+                    upd["reply_markup"] = am
+            if hasattr(method, "parse_mode") and not getattr(method, "entities", None) and not getattr(method, "caption_entities", None):
+                pm = getattr(method, "parse_mode", None)
+                if (isinstance(pm, str) and pm.upper() == "HTML") or (pm is not None and not isinstance(pm, str)):
+                    for field in ("text", "caption"):
+                        val = getattr(method, field, None)
+                        if isinstance(val, str):
+                            nv = anim_transform_text(val)
+                            if nv is not None:
+                                upd[field] = nv
+            if upd:
+                full = method.model_copy(update=upd)
+    except Exception as e:
+        logging.info(f"Kino animatsiya bezashda xato (e'tiborsiz): {e}")
+        full = None
+    if full is not None:
+        try:
+            return await make_request(bot, full)
+        except TelegramBadRequest as e:
+            if "not modified" in str(e).lower():
+                raise
+            _kino_anim_off[getattr(bot, "token", "")] = datetime.now().timestamp() + 600
+            logging.warning(f"Kino bot: animatsiyali emoji qabul qilinmadi, oddiy ko'rinishda yuborilmoqda: {e}")
+    return await make_request(bot, method)
+
 install_reply_label_restore(main_dp)
 
 
@@ -14164,6 +14209,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         b.session.middleware(kino_btn_style_middleware)
         b.session.middleware(media_kind_request_middleware)
         b.session.middleware(kino_i18n_request_middleware)
+        b.session.middleware(kino_anim_middleware)
         try:
             if chans and not is_admin(info, uid) and not is_premium_user(uid):
                 if await get_missing_channels(b, chans, uid):
@@ -23708,6 +23754,7 @@ async def start_child_bot(token: str, bot_type: str):
         child_bot.session.middleware(kino_btn_style_middleware)
         child_bot.session.middleware(media_kind_request_middleware)
         child_bot.session.middleware(kino_i18n_request_middleware)
+        child_bot.session.middleware(kino_anim_middleware)   # animatsiyali emoji (eng oxirida — tarjimadan keyin)
     else:
         child_bot.session.middleware(auto_style_request_middleware)
     try:
