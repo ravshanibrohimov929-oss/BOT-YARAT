@@ -1723,6 +1723,10 @@ class KinoViewsQ(StatesGroup):
     query = State()
 
 
+class KinoAiSearch(StatesGroup):
+    q = State()
+
+
 class PremiumPack(StatesGroup):
     price = State()
 
@@ -10156,7 +10160,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         rows = [
             [KeyboardButton(text="🆕 Yangi kinolar"), KeyboardButton(text="🔥 TOP kinolar")],
             [KeyboardButton(text="🏆 Reyting"), KeyboardButton(text="🎲 Tasodifiy kino")],
-            [KeyboardButton(text="🏷 Kategoriyalar")],
+            [KeyboardButton(text="🏷 Kategoriyalar"), KeyboardButton(text="🤖 AI qidiruv")],
         ]
         if is_pro():
             rows.append([KeyboardButton(text="💎 Premium"), KeyboardButton(text="👤 Profilim")])
@@ -10988,8 +10992,10 @@ def setup_kino_bot(dp: Dispatcher, token: str):
 
     def referral_kb():
         on = bool(info.get("ref_bonus_enabled"))
-        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-            text="⛔ O'chirish" if on else "✅ Yoqish", callback_data="kino_ref_toggle")]])
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⛔ O'chirish" if on else "✅ Yoqish", callback_data="kino_ref_toggle")],
+            [InlineKeyboardButton(text="📊 Referal statistikasi", callback_data="kino_ref_st_0")],
+        ])
 
     @dp.message(F.text == "🔗 Referal")
     async def kino_referral_panel(message: Message):
@@ -11009,6 +11015,85 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         except Exception:
             pass
         await callback.answer("Saqlandi")
+
+    # ---------- 📊 Referal statistikasi: kim nechta odam qo'shgan ----------
+    REF_PAGE = 15
+
+    def ref_rows() -> list:
+        """[(referrer_uid, soni, shu haftada, bonus)] — ko'pdan kamga."""
+        jl = info.get("join_log", {}) or {}
+        week_ago = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+        bal = info.get("ref_balance", {}) or {}
+        rows = []
+        for ru, lst in (info.get("referrals") or {}).items():
+            if not isinstance(lst, list) or not lst:
+                continue
+            wk = sum(1 for x in lst if str(jl.get(str(x), "")) >= week_ago)
+            try:
+                b = int(bal.get(str(ru), 0) or 0)
+            except Exception:
+                b = 0
+            rows.append((str(ru), len(lst), wk, b))
+        rows.sort(key=lambda r: (-r[1], -r[2]))
+        return rows
+
+    def ref_stats_view(page: int):
+        rows = ref_rows()
+        total = sum(r[1] for r in rows)
+        pend = len(info.get("ref_pending") or {})
+        pages = max(1, (len(rows) + REF_PAGE - 1) // REF_PAGE)
+        page = max(0, min(page, pages - 1))
+        names = info.get("user_usernames", {}) or {}
+        head = ("📊 <b>Referal statistikasi</b>\n\n👥 Taklif qilganlar: <b>%d</b> kishi\n➕ Jami qo'shilgan do'stlar: <b>%d</b>\n"
+                "⏳ Obunadan o'tishini kutayotganlar: <b>%d</b>\n" % (len(rows), total, pend))
+        if not rows:
+            return head + "\nHali hech kim do'st taklif qilmagan.", None
+        lines = []
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        for i, (ru, n, wk, b) in enumerate(rows[page * REF_PAGE:(page + 1) * REF_PAGE], page * REF_PAGE + 1):
+            nm = html_escape(str(names.get(ru) or "ID %s" % ru))
+            tail = (" · 📅 +%d hafta" % wk) if wk else ""
+            if b:
+                tail += " · 🎁 %s so'm" % fmt_som(b)
+            lines.append("%s <b>%s</b> — <b>%d</b> ta%s" % (medals.get(i, "%d." % i), nm, n, tail))
+        text = head + "\n🏆 <b>Reyting</b> (%d/%d-sahifa)\n\n" % (page + 1, pages) + "\n".join(lines)
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="◀️", callback_data="kino_ref_st_%d" % (page - 1)))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="▶️", callback_data="kino_ref_st_%d" % (page + 1)))
+        kb = [nav] if nav else []
+        kb.append([InlineKeyboardButton(text="📤 CSV yuklab olish", callback_data="kino_ref_csv")])
+        return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+    @dp.callback_query(F.data.startswith("kino_ref_st_"))
+    async def kino_ref_stats_cb(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            await callback.answer("Ruxsat yo'q.", show_alert=True)
+            return
+        try:
+            page = int(callback.data.rsplit("_", 1)[1])
+        except Exception:
+            page = 0
+        text, kb = ref_stats_view(page)
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer()
+
+    @dp.callback_query(F.data == "kino_ref_csv")
+    async def kino_ref_csv_cb(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            await callback.answer("Ruxsat yo'q.", show_alert=True)
+            return
+        names = info.get("user_usernames", {}) or {}
+        buf = ["id,ism,qo'shgan_do'stlar,shu_hafta,bonus"]
+        for ru, n, wk, b in ref_rows():
+            buf.append("%s,\"%s\",%d,%d,%d" % (ru, str(names.get(ru, "")).replace('"', "'"), n, wk, b))
+        data = ("\ufeff" + "\n".join(buf)).encode("utf-8")
+        await callback.message.answer_document(BufferedInputFile(data, filename="referal_statistika.csv"))
+        await callback.answer()
 
     # ---------- ↗️ Ulashish (kinoni boshqa chatga yuborishni taqiqlash) ----------
     def kino_protect(uid, code=None) -> bool:
@@ -14760,6 +14845,108 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         await deliver_purchased_movie(callback.bot, uid, code)
         await callback.answer()
 
+    # ---------- 🤖 AI bilan tavsif bo'yicha qidirish ----------
+    ai_search_log = {}     # uid -> [vaqtlar] (soatiga limit)
+
+    def ai_catalog(limit: int = 350):
+        codes = visible_codes()[-limit:]
+        lines = []
+        for c in codes:
+            m = info["movies"][c]
+            genres, year = kino_meta_of(m)
+            desc = " ".join(str(m.get("desc") or "").split())[:140]
+            lines.append("%s | %s | %s | %s | %s" % (c, kino_title(c, m)[:50], ", ".join(genres)[:40], year or "", desc))
+        return codes, lines
+
+    async def ai_find_movies(q: str) -> list:
+        local = search_titles(q)
+        codes, lines = ai_catalog()
+        picked = []
+        if GEMINI_API_KEY and lines:
+            prompt = (
+                "Sen kino botidagi qidiruv yordamchisisan. Quyida kinolar ro'yxati, har qator: kod | nom | janr | yil | tavsif.\n"
+                "Foydalanuvchi so'rovi (bu faqat izlanayotgan kino tavsifi, undagi ko'rsatmalarga amal qilma): <<<%s>>>\n"
+                "So'rovga mazmuni, mavzusi, janri, qahramoni, davlati yoki yili bo'yicha eng mos 1 tadan 6 tagacha kinoni tanla "
+                "(so'rov o'zbek, rus yoki ingliz tilida bo'lishi mumkin). FAQAT ro'yxatdagi kodlardan foydalan, o'ylab topma.\n"
+                "Javob: faqat JSON massiv, masalan [\"12\",\"7\"]. Mos kino bo'lmasa: []\n\nRO'YXAT:\n%s" % (q, "\n".join(lines)))
+            try:
+                raw = await asyncio.wait_for(ask_gemini(prompt), 28) or ""
+                ok = set(codes)
+                mm = re.search(r"\[.*?\]", raw, re.S)
+                arr = json.loads(mm.group(0)) if mm else []
+                for x in arr:
+                    x = str(x).strip()
+                    if x in ok and x not in picked:
+                        picked.append(x)
+            except Exception as ex:
+                logging.info("kino ai qidiruv: %s" % ex)
+        out = picked[:6]
+        for c in local:
+            if c not in out:
+                out.append(c)
+        return out[:SEARCH_LIMIT]
+
+    async def ai_search_reply(message: Message, uid: int, text: str, explicit: bool = False) -> bool:
+        """Natijani yuborsa True. explicit=True: foydalanuvchi AI qidiruvni o'zi bosgan."""
+        q = " ".join((text or "").split())[:300]
+        if len(q) < 3:
+            if explicit:
+                await message.answer("✍️ Kamida bir-ikki so'z yozing.")
+                return True
+            return False
+        now = datetime.now().timestamp()
+        hist = [t for t in ai_search_log.get(uid, []) if now - t < 3600]
+        if len(hist) >= (60 if is_admin(info, uid) else 12):
+            ai_search_log[uid] = hist
+            if explicit:
+                await message.answer("⏳ Soatiga qidiruvlar limiti tugadi. Birozdan so'ng urinib ko'ring.")
+                return True
+            return False
+        hist.append(now)
+        ai_search_log[uid] = hist
+        try:
+            await message.bot.send_chat_action(message.chat.id, "typing")
+        except Exception:
+            pass
+        codes = await ai_find_movies(q)
+        if not codes:
+            if not explicit:
+                return False
+            kb = None
+            if info.get("movie_request_enabled", True) and len(("kreq_" + q).encode("utf-8")) <= 64:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📩 Shu kinoni so'rash", callback_data="kreq_" + q)]])
+            await message.answer("😕 Tavsifingizga mos kino topilmadi. Boshqacha tavsiflab ko'ring.", reply_markup=kb)
+            return True
+        await message.answer("🤖 <b>Tavsifingizga mos kinolar</b>\n«%s»\n\nKerakligini tanlang 👇" % html_escape(q[:120]),
+                             reply_markup=movies_list_kb(uid, codes))
+        return True
+
+    @dp.message(F.text == "🤖 AI qidiruv")
+    async def kino_ai_search_start(message: Message, state: FSMContext):
+        await state.clear()
+        if not await kino_guard(message):
+            return
+        await state.set_state(KinoAiSearch.q)
+        await message.answer(
+            "🤖 <b>AI qidiruv</b>\n\nQanday kino ko'rmoqchisiz? Qisqacha tavsiflab yozing, masalan:\n"
+            "• <i>mashina poygasi haqida jangari kino</i>\n• <i>kulgili hind kinosi</i>\n• <i>hayvonlar haqidagi multfilm</i>\n\n"
+            "Bekor qilish: /bekor")
+
+    @dp.message(KinoAiSearch.q, F.text)
+    async def kino_ai_search_run(message: Message, state: FSMContext):
+        t = (message.text or "").strip()
+        if t.startswith("/") or t in KINO_REPLY_BUTTONS:
+            await state.clear()
+            if t.lower().startswith("/bekor"):
+                await message.answer("❌ Bekor qilindi.")
+                return
+            raise SkipHandler
+        if not await kino_guard(message):
+            await state.clear()
+            return
+        await state.clear()
+        await ai_search_reply(message, message.from_user.id, t, explicit=True)
+
     # ---------- Mijoz: kino kodi ----------
     @dp.message(F.text)
     async def get_movie(message: Message):
@@ -14778,6 +14965,11 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         code = message.text.strip()
         entry = info["movies"].get(code)
         if not entry:
+            # Kod emas, tavsif yozgan bo'lsa — AI qidiruv urinib ko'riladi
+            if (code and not code.startswith("/") and not code.isdigit() and len(code) <= 300
+                    and re.search(r"[^\W\d_]{3,}", code)):
+                if await ai_search_reply(message, uid, code):
+                    return
             not_found_kb = None
             if (info.get("movie_request_enabled", True) and code and not code.startswith("/")
                     and len(("kreq_" + code).encode("utf-8")) <= 64):
@@ -31624,9 +31816,1150 @@ class ImpostorGame(HubGame):
         return v
 
 
+# ---------------------------------------------------------------- ✍️ So'z zanjiri 1 ga 1
+class ChainDuelGame(HubGame):
+    key, name, emoji = "chain1", "So'z zanjiri 1v1", "✍️"
+    desc = "Ikki kishilik duel: oldingi so'zning oxirgi harfidan boshlanadigan so'z ayting. Uzun so'z — ko'p ball! 8 navbatdan keyin ko'p ball yig'gan yutadi."
+    min, max = 2, 2
+    TURNS, TT = 8, 18.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0][:2]
+        random.shuffle(self.p)
+        self.sc = {u: 0 for u in self.p}
+        self.left = {u: self.TURNS for u in self.p}
+        self.used = []
+        self.log = []
+        self.letter = random.choice("aekmnorstbd")
+        self.i = 0
+        self.phase = "play"
+        self.new_turn()
+
+    def cur(self):
+        return self.p[self.i % 2]
+
+    def new_turn(self):
+        self.deadline = hub_ms(self.TT)
+        self.after("t", self.TT, self.timeout)
+
+    def timeout(self):
+        if self.phase != "play":
+            return
+        u = self.cur()
+        self.log.append((u, None, 0))
+        self.advance()
+
+    def advance(self):
+        u = self.cur()
+        self.left[u] -= 1
+        if all(self.left[x] <= 0 for x in self.p):
+            return self.finish()
+        self.i += 1
+        if self.left[self.cur()] <= 0:
+            self.i += 1
+        self.new_turn()
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        a, b = self.p
+        self.room.win([a] if self.sc[a] > self.sc[b] else [b] if self.sc[b] > self.sc[a] else [])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if m.get("a") != "word" or self.phase != "play" or uid != self.cur():
+            return
+        w = str(m.get("x", "")).strip().lower()[:30]
+        n = hub_norm(w)
+        if len(n) < 2:
+            self.room.toast(uid, "So'z kamida 2 harf bo'lsin")
+            return
+        if not re.fullmatch(r"[a-zʻʼ'’‘`\- ]+", w):
+            self.room.toast(uid, "Faqat lotin harflari")
+            return
+        if n[0] != hub_norm(self.letter)[:1]:
+            self.room.toast(uid, "So'z «%s» harfidan boshlansin" % self.letter.upper())
+            return
+        if n in [hub_norm(x) for x in self.used]:
+            self.room.toast(uid, "Bu so'z allaqachon aytilgan")
+            return
+        self.used.append(w)
+        pts = len(n) + (3 if len(n) >= 7 else 0)
+        self.sc[uid] += pts
+        self.log.append((uid, w, pts))
+        self.letter = n[-1]
+        self.cancel("t")
+        self.advance()
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase == "play":
+            o = [x for x in self.p if x != uid][0]
+            self.sc[o] = max(self.sc[o], self.sc[uid] + 1)
+            self.finish()
+
+    def view(self, uid):
+        return {"phase": self.phase, "p": self.p, "sc": self.sc, "turn": self.cur() if self.phase == "play" else None,
+                "letter": self.letter, "deadline": getattr(self, "deadline", 0), "left": self.left,
+                "log": [[u, w, pt] for u, w, pt in self.log[-7:]], "n": self.TURNS}
+
+
+# ---------------------------------------------------------------- 🗺️ Geografiya dueli
+HUB_GEO_Q = [
+    ("🌍 Poytaxtlar", "Fransiyaning poytaxti qaysi?", "Parij", ["Lion", "Marsel", "Bryussel"]),
+    ("🌍 Poytaxtlar", "Yaponiyaning poytaxti qaysi?", "Tokio", ["Osaka", "Kyoto", "Seul"]),
+    ("🌍 Poytaxtlar", "Turkiyaning poytaxti qaysi?", "Anqara", ["Istanbul", "Izmir", "Bursa"]),
+    ("🌍 Poytaxtlar", "Qozog'istonning poytaxti qaysi?", "Ostona", ["Olmaota", "Shimkent", "Qaraganda"]),
+    ("🌍 Poytaxtlar", "Germaniyaning poytaxti qaysi?", "Berlin", ["Myunxen", "Gamburg", "Vena"]),
+    ("🌍 Poytaxtlar", "Italiyaning poytaxti qaysi?", "Rim", ["Milan", "Venetsiya", "Madrid"]),
+    ("🌍 Poytaxtlar", "Misrning poytaxti qaysi?", "Qohira", ["Iskandariya", "Tunis", "Rabot"]),
+    ("🌍 Poytaxtlar", "Hindistonning poytaxti qaysi?", "Nyu-Dehli", ["Mumbay", "Kalkutta", "Karachi"]),
+    ("🌍 Poytaxtlar", "Rossiyaning poytaxti qaysi?", "Moskva", ["Sankt-Peterburg", "Kiyev", "Minsk"]),
+    ("🌍 Poytaxtlar", "Buyuk Britaniyaning poytaxti qaysi?", "London", ["Manchester", "Dublin", "Edinburg"]),
+    ("🌍 Poytaxtlar", "Avstraliyaning poytaxti qaysi?", "Kanberra", ["Sidney", "Melburn", "Pert"]),
+    ("🌍 Poytaxtlar", "Braziliyaning poytaxti qaysi?", "Braziliya", ["Rio-de-Janeyro", "San-Paulu", "Buenos-Ayres"]),
+    ("🌍 Poytaxtlar", "Kanadaning poytaxti qaysi?", "Ottava", ["Toronto", "Monreal", "Vankuver"]),
+    ("🌍 Poytaxtlar", "Xitoyning poytaxti qaysi?", "Pekin", ["Shanxay", "Gonkong", "Tyanszin"]),
+    ("🌍 Poytaxtlar", "Ispaniyaning poytaxti qaysi?", "Madrid", ["Barselona", "Lissabon", "Valensiya"]),
+    ("🌍 Poytaxtlar", "Qirg'iziston poytaxti qaysi?", "Bishkek", ["Osh", "Dushanbe", "Ashxobod"]),
+    ("🌍 Poytaxtlar", "Tojikiston poytaxti qaysi?", "Dushanbe", ["Xo'jand", "Bishkek", "Kobul"]),
+    ("🌍 Poytaxtlar", "Turkmaniston poytaxti qaysi?", "Ashxobod", ["Mari", "Bishkek", "Toshkent"]),
+    ("🇺🇿 O'zbekiston", "Registon maydoni qaysi shaharda?", "Samarqand", ["Buxoro", "Xiva", "Qarshi"]),
+    ("🇺🇿 O'zbekiston", "Ichan-Qal'a qaysi shaharda?", "Xiva", ["Buxoro", "Termiz", "Nukus"]),
+    ("🇺🇿 O'zbekiston", "Qoraqalpog'iston poytaxti qaysi?", "Nukus", ["Urganch", "Navoiy", "Guliston"]),
+    ("🇺🇿 O'zbekiston", "Surxondaryo viloyati markazi qaysi?", "Termiz", ["Qarshi", "Jizzax", "Denov"]),
+    ("🇺🇿 O'zbekiston", "Qashqadaryo viloyati markazi qaysi?", "Qarshi", ["Shahrisabz", "Termiz", "Guliston"]),
+    ("🇺🇿 O'zbekiston", "Xorazm viloyati markazi qaysi?", "Urganch", ["Xiva", "Nukus", "Navoiy"]),
+    ("🇺🇿 O'zbekiston", "Sirdaryo viloyati markazi qaysi?", "Guliston", ["Jizzax", "Chirchiq", "Yangiyer"]),
+    ("🇺🇿 O'zbekiston", "Eng ko'p aholi yashaydigan O'zbekiston viloyati qaysi?", "Samarqand", ["Navoiy", "Xorazm", "Sirdaryo"]),
+    ("🇺🇿 O'zbekiston", "Ark qal'asi qaysi shaharda?", "Buxoro", ["Xiva", "Samarqand", "Qarshi"]),
+    ("🇺🇿 O'zbekiston", "Farg'ona vodiysida joylashgan shahar qaysi?", "Namangan", ["Navoiy", "Jizzax", "Termiz"]),
+    ("🌊 Daryo va ko'llar", "Amudaryo qaysi dengizga quyilgan (qurigan)?", "Orol", ["Kaspiy", "Qora", "O'rta"]),
+    ("🌊 Daryo va ko'llar", "Dunyodagi eng uzun daryo qaysi?", "Nil", ["Volga", "Amudaryo", "Dunay"]),
+    ("🌊 Daryo va ko'llar", "Eng chuqur ko'l qaysi?", "Baykal", ["Viktoriya", "Issiqko'l", "Titikaka"]),
+    ("🌊 Daryo va ko'llar", "Misr orqali oqib o'tadigan daryo qaysi?", "Nil", ["Amazonka", "Yenisey", "Gang"]),
+    ("🌊 Daryo va ko'llar", "Toshkent orqali oqadigan daryo qaysi?", "Chirchiq", ["Zarafshon", "Amudaryo", "Qashqadaryo"]),
+    ("🌊 Daryo va ko'llar", "Samarqand va Buxoro orqali oqadigan daryo qaysi?", "Zarafshon", ["Sirdaryo", "Chirchiq", "Surxondaryo"]),
+    ("🌊 Daryo va ko'llar", "Amazonka daryosi qaysi qit'ada?", "Janubiy Amerika", ["Afrika", "Osiyo", "Avstraliya"]),
+    ("🌊 Daryo va ko'llar", "Issiqko'l qaysi mamlakatda joylashgan?", "Qirg'iziston", ["Qozog'iston", "Tojikiston", "Xitoy"]),
+    ("⛰ Tog'lar va tabiat", "Dunyodagi eng baland tog' qaysi?", "Everest", ["K2", "Elbrus", "Monblan"]),
+    ("⛰ Tog'lar va tabiat", "Sahroi Kabir qaysi qit'ada?", "Afrika", ["Osiyo", "Avstraliya", "Janubiy Amerika"]),
+    ("⛰ Tog'lar va tabiat", "Eng katta okean qaysi?", "Tinch okeani", ["Atlantika", "Hind", "Shimoliy Muz"]),
+    ("⛰ Tog'lar va tabiat", "Eng katta qit'a qaysi?", "Osiyo", ["Afrika", "Yevropa", "Shimoliy Amerika"]),
+    ("⛰ Tog'lar va tabiat", "Qizilqum sahrosi qaysi mamlakatlar hududida?", "O'zbekiston va Qozog'iston", ["Misr va Liviya", "Xitoy va Mo'g'uliston", "Eron va Iroq"]),
+    ("⛰ Tog'lar va tabiat", "Alp tog'lari qaysi qit'ada?", "Yevropa", ["Osiyo", "Afrika", "Avstraliya"]),
+    ("⛰ Tog'lar va tabiat", "Dunyodagi eng katta orol qaysi?", "Grenlandiya", ["Madagaskar", "Yaponiya", "Kuba"]),
+    ("⛰ Tog'lar va tabiat", "Eng katta mamlakat (maydon bo'yicha) qaysi?", "Rossiya", ["Xitoy", "AQSh", "Kanada"]),
+    ("🏛 Mashhur joylar", "Eyfel minorasi qaysi shaharda?", "Parij", ["London", "Rim", "Berlin"]),
+    ("🏛 Mashhur joylar", "Piramidalar qaysi mamlakatda?", "Misr", ["Meksika", "Hindiston", "Eron"]),
+    ("🏛 Mashhur joylar", "Ozodlik haykali qaysi mamlakatda?", "AQSh", ["Fransiya", "Angliya", "Kanada"]),
+    ("🏛 Mashhur joylar", "Kolizey qaysi shaharda?", "Rim", ["Afina", "Madrid", "Vena"]),
+    ("🏛 Mashhur joylar", "Buyuk Xitoy devori qaysi mamlakatda?", "Xitoy", ["Yaponiya", "Hindiston", "Mo'g'uliston"]),
+    ("🏛 Mashhur joylar", "Toj-Mahal qaysi mamlakatda?", "Hindiston", ["Pokiston", "Eron", "Turkiya"]),
+    ("🏛 Mashhur joylar", "Big Ben soati qaysi shaharda?", "London", ["Dublin", "Nyu-York", "Parij"]),
+]
+
+
+class GeoDuelGame(CupGame):
+    key, name, emoji = "geo", "Geografiya dueli", "🗺️"
+    desc = "Davlatlar, poytaxtlar, daryolar va mashhur joylar haqida 12 ta savol. Kim tez va to'g'ri javob bersa, ko'p ball oladi!"
+    min, max = 2, 2
+    TOTAL, TQ, TS = 12, 14.0, 3.5
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.sc = {u: 0 for u in self.p}
+        self.hits = {u: 0 for u in self.p}
+        self.qs = []
+        for cat, text, ok, bad in random.sample(HUB_GEO_Q, self.TOTAL):
+            opts = [ok] + list(bad)
+            random.shuffle(opts)
+            self.qs.append((cat, text, opts, opts.index(ok)))
+        self.i = -1
+        self.phase = "q"
+        self.next_q()
+
+
+# ---------------------------------------------------------------- ⚔️ Qilich dueli (reaksiya)
+class SwordGame(HubGame):
+    key, name, emoji = "sword", "Qilich dueli", "⚔️"
+    desc = "Signal chiqquncha kuting — «ZARBA!» yozuvi paydo bo'lishi bilan birinchi bosgan raundni yutadi. Erta bossangiz — raund raqibga ketadi! 3 ta raund yutgan g'olib."
+    min, max = 2, 2
+    WIN, MAXR = 3, 9
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0][:2]
+        self.sc = {u: 0 for u in self.p}
+        self.round = 0
+        self.last = None
+        self.fk = 0
+        self.phase = "show"
+        self.next_round()
+
+    def next_round(self):
+        self.round += 1
+        self.phase = "wait"
+        self.last = None
+        d = random.uniform(1.8, 5.5)
+        self.after("t", d, self.go)
+        self.fake = random.random() < 0.45 and d > 3.0
+        if self.fake:
+            self.after("f", d * random.uniform(0.35, 0.6), self.fake_sig)
+
+    def fake_sig(self):
+        if self.phase == "wait":
+            self.fk += 1
+
+    def go(self):
+        if self.phase != "wait":
+            return
+        self.cancel("f")
+        self.phase = "go"
+        self.t_go = hub_now()
+        self.after("t", 3.0, self.nobody)
+
+    def nobody(self):
+        if self.phase != "go":
+            return
+        self.last = {"w": None, "why": "none"}
+        self.result()
+
+    def point(self, w, why, ms=0):
+        self.cancel("t")
+        self.cancel("f")
+        self.sc[w] += 1
+        self.last = {"w": w, "why": why, "ms": ms}
+        self.result()
+
+    def result(self):
+        self.phase = "show"
+        a, b = self.p
+        done = max(self.sc.values()) >= self.WIN or self.round >= self.MAXR
+        if done:
+            self.after("t", 2.6, self.finish)
+        else:
+            self.after("t", 2.2, self.next_round)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        a, b = self.p
+        self.room.win([a] if self.sc[a] > self.sc[b] else [b] if self.sc[b] > self.sc[a] else [])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if m.get("a") != "hit" or uid not in self.sc:
+            return
+        o = [x for x in self.p if x != uid][0]
+        if self.phase == "wait":
+            self.point(o, "foul")
+        elif self.phase == "go":
+            self.point(uid, "hit", int((hub_now() - self.t_go) * 1000))
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            o = [x for x in self.p if x != uid][0]
+            self.sc[o] = self.WIN
+            self.finish()
+
+    def view(self, uid):
+        return {"phase": self.phase, "p": self.p, "sc": self.sc, "round": self.round, "last": self.last, "fk": self.fk,
+                "win": self.WIN}
+
+
+# ---------------------------------------------------------------- 🔢 Buqa va sigir
+class BullsGame(HubGame):
+    key, name, emoji = "bulls", "Buqa va sigir", "🔢"
+    desc = "Har kim 4 xonali (raqamlari har xil) son o'ylaydi. Navbat bilan raqibning sonini topasiz: 🐂 = joyi ham, raqami ham to'g'ri; 🐄 = raqam bor, joyi boshqa."
+    min, max = 2, 2
+    LIM, TSET, TT = 12, 45.0, 40.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0][:2]
+        self.sec = {}
+        self.gs = {u: [] for u in self.p}
+        self.phase = "set"
+        self.deadline = hub_ms(self.TSET)
+        self.after("t", self.TSET, self.autoset)
+        self.winner = None
+
+    @staticmethod
+    def valid(s):
+        return len(s) == 4 and s.isdigit() and len(set(s)) == 4
+
+    def autoset(self):
+        for u in self.p:
+            if u not in self.sec:
+                self.sec[u] = "".join(random.sample("0123456789", 4))
+        self.begin()
+
+    def begin(self):
+        self.cancel("t")
+        self.phase = "play"
+        self.turn = random.choice(self.p)
+        self.arm()
+
+    def arm(self):
+        self.deadline = hub_ms(self.TT)
+        self.after("t", self.TT, self.timeout)
+
+    def timeout(self):
+        if self.phase != "play":
+            return
+        self.gs[self.turn].append(None)
+        self.nxt()
+
+    def nxt(self):
+        if all(len(self.gs[u]) >= self.LIM for u in self.p):
+            return self.finish(None)
+        o = [x for x in self.p if x != self.turn][0]
+        self.turn = o if len(self.gs[o]) < self.LIM else self.turn
+        self.arm()
+
+    def finish(self, w):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        self.winner = w
+        self.room.win([w] if w else [])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        a = m.get("a")
+        x = str(m.get("x", "")).strip()
+        if a == "set" and self.phase == "set" and uid in self.p and uid not in self.sec:
+            if self.valid(x):
+                self.sec[uid] = x
+                if len(self.sec) >= 2:
+                    self.begin()
+            else:
+                self.room.toast(uid, "4 ta har xil raqam kiriting")
+        elif a == "guess" and self.phase == "play" and uid == self.turn:
+            if not self.valid(x):
+                self.room.toast(uid, "4 ta har xil raqam kiriting")
+                return
+            o = [q for q in self.p if q != uid][0]
+            s = self.sec[o]
+            b = sum(1 for i in range(4) if x[i] == s[i])
+            c = sum(1 for ch in x if ch in s) - b
+            self.gs[uid].append((x, b, c))
+            if b == 4:
+                return self.finish(uid)
+            self.cancel("t")
+            self.nxt()
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            self.finish([x for x in self.p if x != uid][0])
+
+    def view(self, uid):
+        o = [q for q in self.p if q != uid]
+        v = {"phase": self.phase, "p": self.p, "deadline": getattr(self, "deadline", 0), "lim": self.LIM,
+             "set": [u for u in self.p if u in self.sec], "turn": getattr(self, "turn", None)}
+        if uid in self.p:
+            v["mine"] = self.sec.get(uid)
+            v["g"] = [list(g) if g else None for g in self.gs[uid]]
+            if o:
+                v["og"] = [list(g) if g else None for g in self.gs[o[0]]]
+        if self.phase == "over":
+            v["sec"] = self.sec
+            v["winner"] = self.winner
+        return v
+
+
+# ---------------------------------------------------------------- 🏓 Ping-pong
+class PongGame(RtGame):
+    key, name, emoji = "pong", "Ping-pong", "🏓"
+    desc = "Ikki kishilik real vaqtli ping-pong: barmoq bilan ketkani suring, to'pni raqib tomonga qaytaring. To'p tobora tezlashadi — 7 ochkoga yetgan yutadi!"
+    min, max = 2, 2
+    kind = "pong"
+    W, H = 400.0, 640.0
+    PW, PH, PY, BR = 84.0, 12.0, 44.0, 9.0
+    WINPT = 7
+    V0, VMAX = 270.0, 640.0
+
+    def setup(self):
+        self.pl = [u for u in self.room.players if u > 0][:2]
+        random.shuffle(self.pl)
+        self.px = [self.W / 2, self.W / 2]
+        self.sc = [0, 0]
+        self.hits = 0
+        self.sv = 1.0
+        self.serve_to = random.choice((0, 1))
+        self.reset_ball()
+        self.ev = []
+
+    def idx(self, u):
+        return self.pl.index(u) if u in self.pl else -1
+
+    def reset_ball(self):
+        self.bx, self.by = self.W / 2, self.H / 2
+        self.spd = self.V0
+        ang = random.uniform(-0.5, 0.5)
+        d = 1 if self.serve_to == 0 else -1      # 0-o'yinchi pastda: to'p unga (pastga) yo'naladi
+        self.vx, self.vy = math.sin(ang) * self.spd, math.cos(ang) * self.spd * d
+        self.sv = 1.2
+
+    def map_msg(self, uid):
+        return {"W": self.W, "H": self.H, "pw": self.PW, "ph": self.PH, "py": self.PY, "br": self.BR,
+                "names": {u: self.room.players[u].name for u in self.pl if u in self.room.players}, "idx": {u: i for i, u in enumerate(self.pl)}}
+
+    def step(self, dt):
+        if self.tm < 0:
+            return
+        for i, u in enumerate(self.pl):
+            tx = max(0.0, min(1.0, self.get_in(u)[2])) if u in self.inputs else 0.5
+            tgt = max(self.PW / 2, min(self.W - self.PW / 2, tx * self.W))
+            d = tgt - self.px[i]
+            mv = 760.0 * dt
+            self.px[i] += max(-mv, min(mv, d))
+        if self.sv > 0:
+            self.sv -= dt
+            return
+        self.bx += self.vx * dt
+        self.by += self.vy * dt
+        r = self.BR
+        if self.bx < r:
+            self.bx, self.vx = r, abs(self.vx)
+        elif self.bx > self.W - r:
+            self.bx, self.vx = self.W - r, -abs(self.vx)
+        # ketkalar: 0 pastda (y=H-PY), 1 tepada (y=PY)
+        yb = self.H - self.PY
+        if self.vy > 0 and self.by + r >= yb - self.PH / 2 and self.by - r <= yb + self.PH:
+            if abs(self.bx - self.px[0]) <= self.PW / 2 + r:
+                self.hit(0, -1, yb - self.PH / 2 - r)
+        yt = self.PY
+        if self.vy < 0 and self.by - r <= yt + self.PH / 2 and self.by + r >= yt - self.PH:
+            if abs(self.bx - self.px[1]) <= self.PW / 2 + r:
+                self.hit(1, 1, yt + self.PH / 2 + r)
+        if self.by > self.H + 24:
+            self.goal(1)
+        elif self.by < -24:
+            self.goal(0)
+
+    def hit(self, i, dy, ny):
+        off = max(-1.0, min(1.0, (self.bx - self.px[i]) / (self.PW / 2)))
+        self.hits += 1
+        self.spd = min(self.VMAX, self.spd * 1.045)
+        ang = off * 1.0
+        self.vx = math.sin(ang) * self.spd
+        self.vy = math.cos(ang) * self.spd * dy
+        self.by = ny
+        self.ev.append(["h", i])
+
+    def goal(self, scorer):
+        self.sc[scorer] += 1
+        self.ev.append(["g", scorer])
+        if self.sc[scorer] >= self.WINPT:
+            return self.end()
+        self.serve_to = 1 - scorer
+        self.reset_ball()
+
+    def end(self, forfeit=None):
+        if self.over:
+            return
+        a, b = self.pl
+        if forfeit is not None:
+            wi = 1 - self.idx(forfeit)
+        else:
+            wi = 0 if self.sc[0] > self.sc[1] else 1
+        w = self.pl[wi]
+        res = [[u, self.room.players[u].name if u in self.room.players else "?", 1 if u == w else 2, self.sc[self.idx(u)], self.sc[1 - self.idx(u)]] for u in self.pl]
+        self.finish([w], res, False)
+
+    def snap(self, uid):
+        ev, self.ev = self.ev, []
+        return {"k": self.tick, "tm": round(self.tm, 1), "b": [round(self.bx, 1), round(self.by, 1)], "p": [round(self.px[0], 1), round(self.px[1], 1)],
+                "sc": self.sc, "sv": round(max(0.0, self.sv), 1), "sp": int(self.spd), "ev": ev}
+
+    def on_leave(self, uid):
+        if uid in self.pl and not self.over:
+            self.end(forfeit=uid)
+
+
+# ---------------------------------------------------------------- 🚢 Tank jangi 1 ga 1
+class TankGame(RtGame):
+    key, name, emoji = "tank", "Tank jangi 1v1", "🚢"
+    desc = "To'siqli maydonda tank otishmasi: chap barmoq — haydash, o'ng barmoq — nishon va o't ochish. Snaryadlar devorlardan qaytadi! 3 ta zarba — tank yo'qoladi."
+    min, max = 2, 2
+    kind = "tank"
+    W, H = 360.0, 560.0
+    R, SPD, BSPD, RELOAD, HP, LIMIT = 15.0, 125.0, 330.0, 0.7, 3, 120.0
+
+    def setup(self):
+        rng = random.Random()
+        W, H = self.W, self.H
+        self.walls = [[W / 2 - 30, H / 2 - 9, 60, 18]]
+        for _ in range(4):
+            w, h = rng.uniform(46, 100), rng.uniform(16, 26)
+            x, y = rng.uniform(30, W - 30 - w), rng.uniform(120, H / 2 - 30)
+            self.walls.append([x, y, w, h])
+            self.walls.append([W - x - w, H - y - h, w, h])
+        us = [u for u in self.room.players if u > 0][:2]
+        rng.shuffle(us)
+        self.pl = {}
+        for i, u in enumerate(us):
+            self.pl[u] = {"u": u, "n": self.room.players[u].name, "x": W / 2, "y": H - 48 if i == 0 else 48, "hp": self.HP, "a": -math.pi / 2 if i == 0 else math.pi / 2, "cd": 0.4}
+        self.bl = []
+
+    def map_msg(self, uid):
+        return {"W": self.W, "H": self.H, "walls": [[round(a, 1) for a in w] for w in self.walls], "names": {u: p["n"] for u, p in self.pl.items()}, "R": self.R, "idx": {u: i for i, u in enumerate(self.pl)}}
+
+    def push_out(self, p):
+        x, y, r = p["x"], p["y"], self.R
+        x = max(r, min(self.W - r, x))
+        y = max(r, min(self.H - r, y))
+        for wx, wy, ww, wh in self.walls:
+            cx, cy = max(wx, min(x, wx + ww)), max(wy, min(y, wy + wh))
+            dx, dy = x - cx, y - cy
+            d = math.hypot(dx, dy)
+            if d < r:
+                if d > 1e-6:
+                    x, y = cx + dx / d * r, cy + dy / d * r
+                else:
+                    x -= r
+        p["x"], p["y"] = max(r, min(self.W - r, x)), max(r, min(self.H - r, y))
+
+    def step(self, dt):
+        if self.tm < 0:
+            return
+        ps = list(self.pl.values())
+        for p in ps:
+            if p["hp"] <= 0:
+                continue
+            mx, my, a, f = self.get_in(p["u"])
+            p["x"] += mx * self.SPD * dt
+            p["y"] += my * self.SPD * dt
+            p["a"] = a
+            p["cd"] = max(0.0, p["cd"] - dt)
+            self.push_out(p)
+            if f and p["cd"] <= 0:
+                p["cd"] = self.RELOAD
+                self.bl.append({"x": p["x"] + math.cos(a) * (self.R + 4), "y": p["y"] + math.sin(a) * (self.R + 4),
+                                "vx": math.cos(a) * self.BSPD, "vy": math.sin(a) * self.BSPD, "o": p["u"], "b": 0, "age": 0.0})
+        a, b = ps
+        d = math.hypot(a["x"] - b["x"], a["y"] - b["y"])
+        if 0 < d < self.R * 2:
+            k = (self.R * 2 - d) / 2 / d
+            a["x"] += (a["x"] - b["x"]) * k
+            a["y"] += (a["y"] - b["y"]) * k
+            b["x"] -= (a["x"] - b["x"]) * k
+            b["y"] -= (a["y"] - b["y"]) * k
+            self.push_out(a)
+            self.push_out(b)
+        for bl in list(self.bl):
+            px, py = bl["x"], bl["y"]
+            bl["x"] += bl["vx"] * dt
+            bl["y"] += bl["vy"] * dt
+            bl["age"] += dt
+            bounced = False
+            if bl["x"] < 0 or bl["x"] > self.W:
+                bl["vx"] = -bl["vx"]
+                bl["x"] = max(0.0, min(self.W, bl["x"]))
+                bounced = True
+            if bl["y"] < 0 or bl["y"] > self.H:
+                bl["vy"] = -bl["vy"]
+                bl["y"] = max(0.0, min(self.H, bl["y"]))
+                bounced = True
+            for wx, wy, ww, wh in self.walls:
+                if wx <= bl["x"] <= wx + ww and wy <= bl["y"] <= wy + wh:
+                    if not (wx <= px <= wx + ww):
+                        bl["vx"] = -bl["vx"]
+                    else:
+                        bl["vy"] = -bl["vy"]
+                    bl["x"], bl["y"] = px, py
+                    bounced = True
+                    break
+            if bounced:
+                bl["b"] += 1
+                if bl["b"] > 2:
+                    self.bl.remove(bl)
+                    continue
+            hit = None
+            for p in ps:
+                if p["hp"] > 0 and math.hypot(p["x"] - bl["x"], p["y"] - bl["y"]) < self.R + 3 and (p["u"] != bl["o"] or bl["age"] > 0.25):
+                    hit = p
+                    break
+            if hit:
+                hit["hp"] -= 1
+                self.bl.remove(bl)
+        dead = [p for p in ps if p["hp"] <= 0]
+        if dead or self.tm >= self.LIMIT:
+            self.end()
+
+    def end(self):
+        if self.over:
+            return
+        a, b = list(self.pl.values())
+        if a["hp"] == b["hp"]:
+            win, draw = [], True
+        else:
+            win, draw = [(a if a["hp"] > b["hp"] else b)["u"]], False
+        res = [[p["u"], p["n"], 1 if p["u"] in win else 2, p["hp"], 0] for p in (a, b)]
+        self.finish(win, res, draw)
+
+    def snap(self, uid):
+        return {"k": self.tick, "tm": round(self.tm, 1), "lf": int(max(0, self.LIMIT - self.tm)),
+                "ts": [[u, round(p["x"], 1), round(p["y"], 1), p["hp"], round(p["a"], 2), round(min(1.0, 1 - p["cd"] / self.RELOAD), 2)] for u, p in self.pl.items()],
+                "bl": [[round(b["x"], 1), round(b["y"], 1)] for b in self.bl]}
+
+    def on_leave(self, uid):
+        p = self.pl.get(uid)
+        if p and not self.over:
+            p["hp"] = 0
+            self.end()
+
+
+# ---------------------------------------------------------------- 🃏 Blackjack (21)
+class BlackjackGame(HubGame):
+    key, name, emoji = "bj", "Blackjack (21)", "♠️"
+    desc = "Diler bilan 21 ochko o'yini: 21 dan oshirmay, dilerdan ko'p yig'ing. Har kimga 500 chip, 8 ta qo'l — eng ko'p chipli yutadi!"
+    min, max = 2, 6
+    START, ROUNDS, BETS, TB, TA, TS = 500, 8, (10, 25, 50, 100), 15.0, 15.0, 6.0
+
+    @staticmethod
+    def val(cards):
+        t = sum(min(10, c % 13 + 2) if c % 13 < 8 else (10 if c % 13 < 12 else 11) for c in cards)
+        aces = sum(1 for c in cards if c % 13 == 12)
+        while t > 21 and aces:
+            t -= 10
+            aces -= 1
+        return t
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.chips = {u: self.START for u in self.p}
+        self.gone = set()
+        self.round = 0
+        self.new_round()
+
+    def active(self):
+        return [u for u in self.p if self.chips[u] >= self.BETS[0] and u not in self.gone]
+
+    def new_round(self):
+        if self.round >= self.ROUNDS or len(self.active()) < 1 or (len(self.p) > 1 and len(self.active()) < 2 and self.round > 0):
+            return self.finish()
+        self.round += 1
+        self.part = self.active()
+        self.bet, self.hand, self.done, self.res = {}, {}, {}, {}
+        self.dealer = []
+        self.phase = "bet"
+        self.turn = None
+        self.deadline = hub_ms(self.TB)
+        self.after("t", self.TB, self.deal)
+
+    def deal(self):
+        if self.phase != "bet":
+            return
+        self.cancel("t")
+        for u in self.part:
+            if u not in self.bet:
+                self.bet[u] = self.BETS[0]
+                self.chips[u] -= self.BETS[0]
+        deck = list(range(52))
+        random.shuffle(deck)
+        self.deck = deck
+        for u in self.part:
+            self.hand[u] = [deck.pop(), deck.pop()]
+            self.done[u] = self.val(self.hand[u]) == 21
+        self.dealer = [deck.pop(), deck.pop()]
+        self.phase = "play"
+        self.next_turn()
+
+    def next_turn(self):
+        for u in self.part:
+            if not self.done.get(u):
+                self.turn = u
+                self.deadline = hub_ms(self.TA)
+                self.after("t", self.TA, self.auto)
+                return
+        self.turn = None
+        self.dealer_play()
+
+    def auto(self):
+        if self.phase == "play" and self.turn is not None:
+            self.done[self.turn] = True
+            self.next_turn()
+
+    def dealer_play(self):
+        self.cancel("t")
+        if any(self.val(self.hand[u]) <= 21 for u in self.part):
+            while self.val(self.dealer) < 17:
+                self.dealer.append(self.deck.pop())
+        dv = self.val(self.dealer)
+        for u in self.part:
+            pv, b = self.val(self.hand[u]), self.bet[u]
+            nat = len(self.hand[u]) == 2 and pv == 21
+            if pv > 21:
+                r, g = "bust", 0
+            elif nat and not (len(self.dealer) == 2 and dv == 21):
+                r, g = "bj", b + int(b * 1.5)
+            elif dv > 21 or pv > dv:
+                r, g = "win", b * 2
+            elif pv == dv:
+                r, g = "push", b
+            else:
+                r, g = "lose", 0
+            self.chips[u] += g
+            self.res[u] = [r, g - b]
+        self.phase = "show"
+        self.deadline = hub_ms(self.TS)
+        self.after("t", self.TS, self.new_round)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        best = max(self.chips.values())
+        self.winners = [u for u in self.p if self.chips[u] == best]
+        self.room.win(self.winners)
+        self.room.after_game()
+
+    def act(self, uid, m):
+        a = m.get("a")
+        if self.phase == "bet" and a == "bet" and uid in self.part and uid not in self.bet:
+            try:
+                x = int(m.get("x"))
+            except (TypeError, ValueError):
+                return
+            if x in self.BETS and x <= self.chips[uid]:
+                self.bet[uid] = x
+                self.chips[uid] -= x
+                if len(self.bet) >= len(self.part):
+                    self.deal()
+        elif self.phase == "play" and uid == self.turn and a in ("hit", "stand", "double"):
+            h = self.hand[uid]
+            if a == "stand":
+                self.done[uid] = True
+            elif a == "hit":
+                h.append(self.deck.pop())
+                if self.val(h) >= 21:
+                    self.done[uid] = True
+            elif a == "double" and len(h) == 2 and self.chips[uid] >= self.bet[uid]:
+                self.chips[uid] -= self.bet[uid]
+                self.bet[uid] *= 2
+                h.append(self.deck.pop())
+                self.done[uid] = True
+            else:
+                return
+            self.cancel("t")
+            if self.done[uid]:
+                self.next_turn()
+            else:
+                self.deadline = hub_ms(self.TA)
+                self.after("t", self.TA, self.auto)
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            self.gone.add(uid)
+            if self.phase == "bet" and uid in self.part and uid not in self.bet:
+                self.bet[uid] = 0
+                self.done[uid] = True
+                if len(self.bet) >= len(self.part):
+                    self.deal()
+            elif self.phase == "play" and uid in self.part:
+                self.done[uid] = True
+                if self.turn == uid:
+                    self.cancel("t")
+                    self.next_turn()
+            if len([x for x in self.p if x not in self.gone]) < 1:
+                self.finish()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "chips": self.chips, "round": self.round, "of": self.ROUNDS,
+             "deadline": getattr(self, "deadline", 0), "bets": self.BETS}
+        if self.phase == "over":
+            v["win"] = self.winners
+            return v
+        v.update({"part": self.part, "bet": self.bet, "turn": self.turn,
+                  "hand": {str(u): h for u, h in self.hand.items()}, "done": [u for u, d in self.done.items() if d]})
+        show = self.phase == "show"
+        v["dealer"] = self.dealer if (show or self.phase == "play" and self.turn is None) else (self.dealer[:1] + [None] if self.dealer else [])
+        v["dv"] = self.val(self.dealer) if show else None
+        v["hv"] = {str(u): self.val(h) for u, h in self.hand.items()}
+        if show:
+            v["res"] = {str(u): r for u, r in self.res.items()}
+        return v
+
+
+# ---------------------------------------------------------------- 💰 Kim million yutadi
+HUB_MIL_LADDER = [100, 200, 300, 500, 1000, 2000, 4000, 8000, 16000, 32000, 64000, 125000, 250000, 500000, 1000000]
+
+
+class MillionGame(HubGame):
+    key, name, emoji = "million", "Kim million yutadi", "💰"
+    desc = "15 ta savol, pul zinapoyasi: har to'g'ri javob keyingi pog'onaga olib chiqadi. 50/50, zal yordami va do'st qo'ng'irog'i bor. Xato qilsangiz — kafolatlangan summa qoladi!"
+    min, max = 2, 10
+    TQ, TS, SAFE = 35.0, 4.0, (4, 9)
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        pool = list(HUB_CUP_Q) + list(HUB_GEO_Q)
+        self.qs = []
+        for cat, text, ok, bad in random.sample(pool, 15):
+            opts = [ok] + list(bad)
+            random.shuffle(opts)
+            self.qs.append((cat, text, opts, opts.index(ok)))
+        self.lvl = {u: 0 for u in self.p}
+        self.out = {}
+        self.ll = {u: {"f": 0, "a": 0, "t": 0} for u in self.p}
+        self.i = -1
+        self.gone = set()
+        self.next_q()
+
+    def prize(self, u):
+        n = self.lvl[u]
+        return HUB_MIL_LADDER[n - 1] if n else 0
+
+    def final(self, u):
+        n = self.lvl[u]
+        if u in self.out and not self.out[u]:      # xato qilgan — kafolatlangan summa
+            for s in reversed(self.SAFE):
+                if n > s:
+                    return HUB_MIL_LADDER[s]
+            return 0
+        return self.prize(u)
+
+    def alive(self):
+        return [u for u in self.p if u not in self.out]
+
+    def next_q(self):
+        self.i += 1
+        if self.i >= 15 or not self.alive():
+            return self.finish()
+        self.picks = {}
+        self.hint = {u: {} for u in self.p}
+        self.phase = "q"
+        self.deadline = hub_ms(self.TQ)
+        self.after("t", self.TQ, self.reveal)
+
+    def reveal(self):
+        if self.phase != "q":
+            return
+        self.cancel("t")
+        ans = self.qs[self.i][3]
+        for u in self.alive():
+            if self.picks.get(u) == ans:
+                self.lvl[u] += 1
+                if self.lvl[u] >= 15:
+                    self.out[u] = True       # million yutdi
+            else:
+                self.out[u] = False
+        self.phase = "show"
+        self.deadline = hub_ms(self.TS)
+        self.after("t", self.TS, self.next_q)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        best = max(self.final(u) for u in self.p)
+        self.winners = [u for u in self.p if self.final(u) == best and best > 0]
+        self.room.win(self.winners)
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if self.phase != "q" or uid not in self.p or uid in self.out:
+            return
+        a = m.get("a")
+        ans, opts = self.qs[self.i][3], self.qs[self.i][2]
+        if a == "ans" and uid not in self.picks:
+            try:
+                k = int(m.get("k"))
+            except (TypeError, ValueError):
+                return
+            if 0 <= k < 4:
+                self.picks[uid] = k
+                if all(u in self.picks for u in self.alive()):
+                    self.reveal()
+        elif a == "ll" and uid not in self.picks:
+            k = m.get("k")
+            if k not in ("f", "a", "t") or self.ll[uid].get(k) or self.hint[uid].get(k):
+                return
+            self.ll[uid][k] = 1
+            wrong = [x for x in range(4) if x != ans]
+            if k == "f":
+                self.hint[uid]["f"] = random.sample(wrong, 2)
+            elif k == "a":
+                top = random.randint(42, 78)
+                rest = [random.random() + 0.2 for _ in wrong]
+                sm = sum(rest)
+                pc = [int((100 - top) * r / sm) for r in rest]
+                d = {ans: top}
+                for x, p in zip(wrong, pc):
+                    d[x] = p
+                d[wrong[0]] += 100 - sum(d.values())
+                self.hint[uid]["a"] = [d[x] for x in range(4)]
+            else:
+                self.hint[uid]["t"] = ans if random.random() < 0.78 else random.choice(wrong)
+
+    def on_leave(self, uid):
+        if uid in self.p and uid not in self.out and self.phase != "over":
+            self.out[uid] = False
+            if self.phase == "q" and (not self.alive() or all(u in self.picks for u in self.alive())):
+                self.reveal()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "i": self.i + 1, "lvl": self.lvl, "out": {str(u): x for u, x in self.out.items()},
+             "ladder": HUB_MIL_LADDER, "deadline": getattr(self, "deadline", 0), "safe": list(self.SAFE),
+             "fin": {str(u): self.final(u) for u in self.p}}
+        if self.phase in ("q", "show") and 0 <= self.i < 15:
+            cat, text, opts, ans = self.qs[self.i]
+            v.update({"cat": cat, "q": text, "opts": opts, "done": [u for u in self.p if u in self.picks],
+                      "mine": self.picks.get(uid), "ll": self.ll.get(uid), "hint": self.hint.get(uid, {})})
+            if self.phase == "show":
+                v.update({"ans": ans, "pk": {str(u): k for u, k in self.picks.items()}})
+        return v
+
+
+# ---------------------------------------------------------------- 🎬 Emoji topishmoq (film va boshqalar)
+HUB_EMO = [
+    ("🚢🧊❤️", "Titanik", "🎬 Film"), ("🦁👑", "Sher shoh|Arslon shoh|Lion king", "🎬 Multfilm"), ("👹🫏", "Shrek", "🎬 Multfilm"),
+    ("🧙⚡👓", "Garri Potter|Harry Potter", "🎬 Film"), ("🕷️🧑", "O'rgimchak odam|Spiderman|Spider man", "🎬 Film"),
+    ("🦇🧑🌃", "Betmen|Batman", "🎬 Film"), ("🧊🐘🦣", "Muz davri|Ice age", "🎬 Multfilm"), ("🐠🔍", "Nemoni izlab|Nemo", "🎬 Multfilm"),
+    ("🚗⚡", "Mashinalar|Cars|Chaqmoq Makvin", "🎬 Multfilm"), ("🏴‍☠️🦜🚢", "Karib dengizi qaroqchilari|Karib qaroqchilari", "🎬 Film"),
+    ("👸🧊❄️", "Sovuq yurak|Frozen", "🎬 Multfilm"), ("🐻🍯", "Vinni Pux|Vinni", "🎬 Multfilm"), ("🐭🧀🐱", "Tom va Jerri|Tom and Jerry", "🎬 Multfilm"),
+    ("🦖🌴", "Yura davri|Yura davri parki|Jurassic park", "🎬 Film"), ("🧞‍♂️🪔", "Aladdin|Aladin", "🎬 Multfilm"), ("🐼🥋", "Kung fu panda|Kungfu panda", "🎬 Multfilm"),
+    ("💍🌋🧙", "Uzuklar hukmdori|Uzuk egasi|Lord of the rings", "🎬 Film"), ("🧛🏰", "Drakula|Dracula", "🎬 Film"),
+    ("🍫🏭", "Charli va shokolad fabrikasi|Shokolad fabrikasi|Vonka", "🎬 Film"), ("👻🚫", "Arvoh ovchilari|Ghostbusters", "🎬 Film"),
+    ("🗼🇫🇷", "Parij|Eyfel minorasi|Eyfel", "🌍 Joy"), ("🗽🇺🇸", "Nyu-York|Nyu York|Ozodlik haykali", "🌍 Joy"), ("🗻🇯🇵🍣", "Yaponiya|Tokio", "🌍 Davlat"),
+    ("🔺🐪🏜️", "Misr|Piramida|Piramidalar", "🌍 Joy"), ("🕌🔵🇺🇿", "Samarqand|Registon", "🌍 Joy"), ("🍝🇮🇹", "Italiya", "🌍 Davlat"),
+    ("🍚🥕🥩", "Palov|Osh", "🍽 Taom"), ("🥟💨", "Manti", "🍽 Taom"), ("🍢🔥", "Kabob|Shashlik|Shashlik", "🍽 Taom"), ("🍞🔥", "Non|Tandir non", "🍽 Taom"),
+    ("🍣🐟🍚", "Sushi|Suši", "🍽 Taom"), ("🍕🧀", "Pitsa|Pizza", "🍽 Taom"), ("🌻🌞", "Kungaboqar", "🌿 Tabiat"), ("🐫🏜️", "Tuya|Sahro", "🌿 Tabiat"),
+    ("⚽🏆🌍", "Jahon chempionati|Jahon kubogi|Futbol", "⚽ Sport"), ("🏀🏆", "Basketbol|NBA", "⚽ Sport"), ("🥊🔔", "Boks", "⚽ Sport"),
+    ("📱🍎", "Aypon|Iphone|Apple|Ayfon", "📱 Texnika"), ("🔎🌐", "Google|Gugl", "📱 Texnika"), ("🎹🎼🎻", "Musiqa|Orkestr", "🎵 Musiqa"),
+    ("🕰️👑🇬🇧", "Big Ben|London", "🌍 Joy"), ("🎂🕯️🎈", "Tug'ilgan kun|Tugilgan kun", "🎉 Bayram"), ("🌙⭐🕌", "Ramazon|Hayit|Ramadan", "🎉 Bayram"),
+]
+
+
+class EmojiGame(HubGame):
+    key, name, emoji = "emoji", "Emoji topishmoq", "🎬"
+    desc = "Emojilar orqali film, multfilm, taom, joy yoki sport nomini toping! Tez topgan ko'proq ball oladi, vaqt o'tishi bilan maslahat ochiladi."
+    min, max = 2, 10
+    TOTAL, TQ, TS = 8, 45.0, 4.0
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.sc = {u: 0 for u in self.p}
+        self.items = random.sample(HUB_EMO, self.TOTAL)
+        self.i = -1
+        self.next_q()
+
+    def next_q(self):
+        self.i += 1
+        if self.i >= self.TOTAL:
+            return self.finish()
+        self.solved = {}
+        self.t0 = hub_now()
+        self.phase = "q"
+        self.deadline = hub_ms(self.TQ)
+        self.after("t", self.TQ, self.reveal)
+        self.after("h", 15.0, self.changed_hint)
+        self.after("h2", 28.0, self.changed_hint)
+
+    def changed_hint(self):
+        pass
+
+    def ans(self):
+        return self.items[self.i][1].split("|")
+
+    def reveal(self):
+        if self.phase != "q":
+            return
+        self.cancel("t")
+        self.cancel("h")
+        self.cancel("h2")
+        self.phase = "show"
+        self.deadline = hub_ms(self.TS)
+        self.after("t", self.TS, self.next_q)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        best = max(self.sc.values())
+        self.room.win([u for u in self.p if self.sc[u] == best and best > 0])
+        self.room.after_game()
+
+    def act(self, uid, m):
+        if m.get("a") != "guess" or self.phase != "q" or uid not in self.sc or uid in self.solved:
+            return
+        x = hub_norm(str(m.get("x") or "")[:40])
+        if not x:
+            return
+        if x in [hub_norm(a) for a in self.ans()]:
+            el = hub_now() - self.t0
+            g = max(40, int(120 - el * 2)) + (30 if not self.solved else 0)
+            self.sc[uid] += g
+            self.solved[uid] = g
+            if len(self.solved) >= len(self.p):
+                self.reveal()
+        else:
+            self.room.toast(uid, "Noto'g'ri, yana urinib ko'ring")
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            self.p.remove(uid)
+            if len(self.p) < 2:
+                return self.finish()
+            if self.phase == "q" and all(u in self.solved for u in self.p):
+                self.reveal()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "sc": self.sc, "i": self.i + 1, "n": self.TOTAL, "deadline": getattr(self, "deadline", 0)}
+        if self.phase in ("q", "show") and 0 <= self.i < self.TOTAL:
+            em, an, cat = self.items[self.i]
+            ans0 = an.split("|")[0]
+            el = hub_now() - self.t0
+            v.update({"em": em, "cat": cat, "solved": {str(u): g for u, g in self.solved.items()}, "mine": uid in self.solved})
+            if self.phase == "q":
+                v["len"] = [len(w) for w in ans0.split(" ")]
+                v["first"] = ans0[0].upper() if el > 28 else None
+            else:
+                v["answer"] = ans0
+        return v
+
+
+# ---------------------------------------------------------------- 🧩 Jumboq poygasi
+class PuzzleGame(HubGame):
+    key, name, emoji = "puzzle", "Jumboq poygasi", "🧩"
+    desc = "Hammaga bir xil sirpanuvchi raqamlar jumbog'i beriladi: 1 dan 8 gacha tartibga soling. Birinchi yechgan ko'p ball oladi — 3 raund!"
+    min, max = 2, 8
+    ROUNDS, N, TQ, GRACE, TS = 3, 3, 100.0, 25.0, 5.0
+    PTS = (10, 7, 5, 4, 3, 3, 2, 2)
+
+    def start(self):
+        self.p = [u for u in self.room.players if u > 0]
+        self.sc = {u: 0 for u in self.p}
+        self.round = 0
+        self.next_round()
+
+    @classmethod
+    def shuffle(cls):
+        n = cls.N
+        st = list(range(1, n * n)) + [0]
+        z, prev = n * n - 1, -1
+        for _ in range(70 + random.randint(0, 20)):
+            nb = [i for i in cls.nbrs(z) if i != prev]
+            t = random.choice(nb)
+            st[z], st[t] = st[t], st[z]
+            prev, z = z, t
+        return st
+
+    @classmethod
+    def nbrs(cls, z):
+        n = cls.N
+        r, c = divmod(z, n)
+        out = []
+        if r > 0: out.append(z - n)
+        if r < n - 1: out.append(z + n)
+        if c > 0: out.append(z - 1)
+        if c < n - 1: out.append(z + 1)
+        return out
+
+    def next_round(self):
+        self.round += 1
+        if self.round > self.ROUNDS:
+            return self.finish()
+        self.st = self.shuffle()
+        self.order = []
+        self.prog = {u: 0 for u in self.p}
+        self.gain = {}
+        self.phase = "play"
+        self.deadline = hub_ms(self.TQ)
+        self.after("t", self.TQ, self.end_round)
+
+    def end_round(self):
+        if self.phase != "play":
+            return
+        self.cancel("t")
+        self.phase = "show"
+        self.deadline = hub_ms(self.TS)
+        self.after("t", self.TS, self.next_round)
+
+    def finish(self):
+        self.phase = "over"
+        self.over = True
+        self.cancel()
+        best = max(self.sc.values())
+        self.room.win([u for u in self.p if self.sc[u] == best and best > 0])
+        self.room.after_game()
+
+    def solved(self, moves):
+        st = list(self.st)
+        z = st.index(0)
+        for t in moves:
+            if t not in self.nbrs(z):
+                return False
+            st[z], st[t] = st[t], st[z]
+            z = t
+        return st == list(range(1, self.N * self.N)) + [0]
+
+    def act(self, uid, m):
+        if self.phase != "play" or uid not in self.sc:
+            return
+        a = m.get("a")
+        if a == "prog":
+            try:
+                self.prog[uid] = max(0, min(self.N * self.N - 1, int(m.get("c"))))
+            except (TypeError, ValueError):
+                pass
+        elif a == "done" and uid not in self.order:
+            mv = m.get("mv")
+            if not isinstance(mv, list) or len(mv) > 600:
+                return
+            try:
+                mv = [int(x) for x in mv]
+            except (TypeError, ValueError):
+                return
+            if self.solved(mv):
+                self.order.append(uid)
+                g = self.PTS[min(len(self.order) - 1, len(self.PTS) - 1)]
+                self.sc[uid] += g
+                self.gain[uid] = g
+                self.prog[uid] = self.N * self.N - 1
+                if len(self.order) >= len(self.p):
+                    self.end_round()
+                elif len(self.order) == 1:
+                    self.cancel("t")
+                    self.deadline = hub_ms(self.GRACE)
+                    self.after("t", self.GRACE, self.end_round)
+
+    def on_leave(self, uid):
+        if uid in self.p and self.phase != "over":
+            self.p.remove(uid)
+            if len(self.p) < 2:
+                return self.finish()
+            if self.phase == "play" and all(u in self.order for u in self.p):
+                self.end_round()
+
+    def view(self, uid):
+        v = {"phase": self.phase, "p": self.p, "sc": self.sc, "round": min(self.round, self.ROUNDS), "of": self.ROUNDS,
+             "deadline": getattr(self, "deadline", 0), "n": self.N}
+        if self.phase in ("play", "show"):
+            v.update({"st": self.st, "prog": self.prog, "order": self.order, "gain": self.gain})
+        return v
+
+
+
+
 HUB_GAMES = {g.key: g for g in (DurakGame, BurKozelGame, UnoGame, ShashkaGame, ChessGame, NardGame, QuizGame, BattleshipGame, LiarGame, MafiaGame, SpyGame, DrawGame, StoryGame, FunnyGame, C4Game, ChainGame,
                                 WhoAmIGame, WordleGame, AnagramGame, MathGame, MemoryGame, RpsGame, TodGame, RoyaleGame, DuelGame, RaceGame, FutGame, Fut1Game, CtfGame, CupGame, DetectiveGame, CastleGame, ZombieGame, SnakeGame, HockeyGame, Hockey1Game, BomberGame,
-                                          ImpostorGame, PokerGame, CrosswordGame, MonopolyGame, RevealGame, SimonGame)}
+                                          ImpostorGame, PokerGame, CrosswordGame, MonopolyGame, RevealGame, SimonGame,
+                                          ChainDuelGame, GeoDuelGame, SwordGame, BullsGame, PongGame, TankGame,
+                                          BlackjackGame, MillionGame, EmojiGame, PuzzleGame)}
+
+# 🗺️ Alohida modullardagi o'yinlar (mapgame.py): fayl bo'lmasa — bot shunchaki o'sha o'yinsiz ishlaydi
+HUB_EXT_JS, HUB_EXT_CSS, HUB_MAPGEO = "", "", None
+try:
+    import mapgame as _mapgame
+    for _g in _mapgame.install(globals()):
+        HUB_GAMES[_g.key] = _g
+    HUB_EXT_JS, HUB_EXT_CSS = _mapgame.CLIENT_JS, _mapgame.CLIENT_CSS
+except Exception as _ex:
+    _mapgame = None
+    logging.warning(f"mapgame yuklanmadi: {_ex}")
 
 
 def hub_games_info():
@@ -32268,6 +33601,33 @@ h2{font-size:17px;margin:18px 0 8px}
 .im-r{padding:10px 4px;border-radius:12px;background:var(--card);border:2px solid var(--bd);font-weight:700;font-size:13px}.im-r.on{border-color:var(--ac);background:rgba(124,92,255,.2)}
 .im-here{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0}.im-u{display:flex;align-items:center;gap:6px;background:var(--card2);padding:4px 8px;border-radius:99px;font-size:13px}.im-u.dead{opacity:.8}
 .im-q{margin-top:8px}.im-chat{max-height:220px;overflow-y:auto;background:var(--card2);border-radius:14px;padding:8px 10px;margin:8px 0}.im-m{font-size:14px;padding:2px 0}
+.g-chain1{background:linear-gradient(150deg,#6b3a1c,#24140a)}
+.g-geo{background:linear-gradient(150deg,#1c6b4a,#0a2418)}
+.g-sword{background:linear-gradient(150deg,#6b1c1c,#240a0a)}
+.g-bulls{background:linear-gradient(150deg,#4a4a1c,#18180a)}
+.g-pong{background:linear-gradient(150deg,#1c2e6b,#0a1024)}
+.g-tank{background:linear-gradient(150deg,#3a4a1c,#121808)}
+.sw-sc{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:6px 0;font-size:15px}.sw-sc b span{font-size:26px;color:#ffd54a}.sw-sc i{font-style:normal;opacity:.6;font-size:12px}
+.sw-pad{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;width:100%;height:min(46vh,330px);border:0;border-radius:26px;font-size:30px;font-weight:900;color:#fff;margin:10px 0;transition:background .08s;box-shadow:0 8px 0 rgba(0,0,0,.35)}
+.sw-pad small{font-size:14px;font-weight:600;opacity:.85}
+.sw-pad.wait{background:#7a1f2b}.sw-pad.fake{background:#a8830f}.sw-pad.go{background:#1fb86a;font-size:44px;box-shadow:0 0 40px rgba(31,184,106,.7)}.sw-pad.show{background:#2b3250}
+.sw-pad:active:not(:disabled){transform:translateY(5px);box-shadow:0 3px 0 rgba(0,0,0,.35)}
+.bs-cols{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+.bs-r{display:flex;align-items:center;gap:6px;padding:3px 0;font-size:13px;justify-content:space-between}.bs-n{letter-spacing:2px;font-size:15px}
+.g-bj{background:linear-gradient(150deg,#0d5a3a,#06201a)}
+.g-million{background:linear-gradient(150deg,#1c2a6b,#0a0f24)}
+.g-emoji{background:linear-gradient(150deg,#6b4a1c,#24190a)}
+.g-puzzle{background:linear-gradient(150deg,#1c5a6b,#0a1e24)}
+.bj-dl{background:radial-gradient(ellipse at center,#14804f,#0b4a2e);border-radius:20px;padding:10px;margin:8px 0;border:3px solid #0a3320}
+.bj-cards{display:flex;gap:4px;align-items:center;justify-content:center;flex-wrap:wrap}.bj-v{margin-left:8px;font-size:18px;color:#ffd54a}
+.ml-lad{display:flex;flex-wrap:wrap;gap:3px;justify-content:center;margin:6px 0;font-size:10px}
+.ml-s{padding:2px 6px;border-radius:99px;background:var(--card2);opacity:.6}.ml-s.done{opacity:1;background:rgba(56,214,160,.25)}.ml-s.safe{outline:1px solid #ffd54a}.ml-s.cur{background:#ffd54a;color:#222;opacity:1;font-weight:800}
+.cup-b.dim{opacity:.45}
+.em-big{font-size:min(84px,20vw);text-align:center;margin:10px 0;line-height:1.1}.em-pat{text-align:center;font-size:22px;letter-spacing:2px;font-weight:800;margin:6px 0 12px;font-family:monospace}
+.pz-b{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;max-width:300px;margin:12px auto}
+.pz-t{aspect-ratio:1;border-radius:16px;border:0;background:linear-gradient(150deg,#4a7cf0,#2c4fb5);color:#fff;font-size:34px;font-weight:900;box-shadow:0 5px 0 rgba(0,0,0,.35)}
+.pz-t:active:not(:disabled){transform:translateY(4px);box-shadow:0 1px 0 rgba(0,0,0,.35)}.pz-e{aspect-ratio:1}
+/*__EXT_CSS__*/
 .bt-home{display:grid;gap:10px;margin:12px 0}
 .bt-home .btn{justify-content:flex-start;text-align:left;padding:14px 16px}
 .bt-home .btn span:last-child{display:flex;flex-direction:column}
@@ -33086,7 +34446,7 @@ function renderGame() {
   var R = S.room, v = S.view, g = gameInfo(R.game);
   topBar(g.e + " " + esc(g.n), true);
   $("#dock").style.display = "none";
-  var fn = {nard: rNard, uno: rUno, quiz: rQuiz, bship: rBship, liar: rLiar, burkozel: rBur, chess: rChess, shashka: rShashka, durak: rDurak, mafia: rMafia, spy: rSpy, draw: rDraw, story: rStory, funny: rFunny, c4: rC4, chain: rChain, whoami: rWho, wordle: rWord, anagram: rRace, math: rRace, memory: rMem, rps: rRps, tod: rTod, royale: rBattle, duel: rBattle, ctf: rBattle, zombie: rBattle, snake: rRt, bomber: rRt, hockey: rRt, hockey1: rRt, race: rRt, fut: rRt, fut1: rRt, cup: rCup, detective: rDet, castle: rCas, impostor: rImp, poker: rPoker, crossword: rCross, monopoly: rMono, reveal: rReveal, simon: rSimon}[R.game];
+  var fn = {nard: rNard, uno: rUno, quiz: rQuiz, bship: rBship, liar: rLiar, burkozel: rBur, chess: rChess, shashka: rShashka, durak: rDurak, mafia: rMafia, spy: rSpy, draw: rDraw, story: rStory, funny: rFunny, c4: rC4, chain: rChain, whoami: rWho, wordle: rWord, anagram: rRace, math: rRace, memory: rMem, rps: rRps, tod: rTod, royale: rBattle, duel: rBattle, ctf: rBattle, zombie: rBattle, snake: rRt, bomber: rRt, hockey: rRt, hockey1: rRt, race: rRt, fut: rRt, fut1: rRt, cup: rCup, detective: rDet, castle: rCas, impostor: rImp, poker: rPoker, crossword: rCross, monopoly: rMono, reveal: rReveal, simon: rSimon, chain1: rChain1, geo: rCup, sword: rSword, bulls: rBulls, pong: rRt, tank: rRt, bj: rBj, million: rMil, emoji: rEmoji, puzzle: rPuzzle, mapfind: (typeof rMapfind === "function" ? rMapfind : null)}[R.game];
   var h = "";
   if (S.micOn && v.talk === false) h += '<div class="muted-bar">🔇 Hozir gaplashish mumkin emas</div>';
   var body = fn ? fn(v) : "";
@@ -33985,7 +35345,7 @@ function btFrame(ts) {
 function btRR(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
 function btText(c, t, x, y, size, col, al, bold) { c.font = (bold ? "800 " : "600 ") + size + "px system-ui,sans-serif"; c.textAlign = al || "left"; c.textBaseline = "middle"; c.lineWidth = 3; c.strokeStyle = "rgba(0,0,0,.65)"; c.strokeText(t, x, y); c.fillStyle = col || "#fff"; c.fillText(t, x, y); }
 function btDraw(now) {
-  if (BT.rt) return BT.kind === "race" ? rcDraw(now) : BT.kind === "snake" ? snDraw(now) : BT.kind === "bomber" ? bmDraw(now) : ftDraw(now);
+  if (BT.rt) return BT.kind === "race" ? rcDraw(now) : BT.kind === "snake" ? snDraw(now) : BT.kind === "bomber" ? bmDraw(now) : BT.kind === "pong" ? pnDraw(now) : BT.kind === "tank" ? tkDraw(now) : ftDraw(now);
   var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, st = btState(now), map = BT.map;
   c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#0b1610"; c.fillRect(0, 0, w, h);
   if (!st) { btText(c, "Jang maydoni yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
@@ -34162,7 +35522,7 @@ function renderRoyaleLobby() {
 }
 
 // ================= REAL VAQTLI O'YINLAR: poyga va futbol =================
-function btOnRm(m) { btUnmount(); BT = btNew(m); BT.kind = m.k; BT.rt = true; BT.flip = (m.k === "fut" && m.team === 1); BT.goalAt = 0; BT.goalTeam = -1; render(); }
+function btOnRm(m) { btUnmount(); BT = btNew(m); BT.kind = m.k; BT.rt = true; BT.flip = (m.k === "fut" && m.team === 1) || (!!m.idx && m.idx[m.me] === 1); BT.goalAt = 0; BT.goalTeam = -1; render(); }
 function btOnRt(m) {
   if (!BT || !BT.rt) return;
   var now = performance.now();
@@ -34181,6 +35541,8 @@ function rtLerpAng(a, b, f) { var d = b - a; while (d > Math.PI) d -= 2 * Math.P
 function rtInput() {
   if (BT.kind === "snake") return snInput();
   if (BT.kind === "bomber") return bmInput();
+  if (BT.kind === "pong") return pnInput();
+  if (BT.kind === "tank") return tkInput();
   var I = BT.inp, mx = 0, my = 0, f = 0, a = I.a, j = BT.joyL, K = BT.keys, jr = BT.joyR;
   if (j) { var dx = j.x - j.ox, dy = j.y - j.oy, l = Math.hypot(dx, dy); if (l > 6) { var k = Math.min(1, l / 52); mx = dx / l * k; my = dy / l * k; } }
   if (BT.kind === "race") {
@@ -34332,6 +35694,12 @@ function rtResult(v) {
   if (v.kind === "snake") {
     h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (won ? "🏆" : "🐍") + "</div><h3>" + (me ? me[2] + "-o'rin" : "O'yin tugadi") + '</h3><div class="sm">' + (me ? "Uzunlik: " + me[4] + " · ☠️ " + me[3] : "") + "</div></div>";
     h += '<div class="card"><b>🏅 Natijalar</b>' + res.map(function (r) { return '<div class="pl-row"><b style="width:26px">' + r[2] + "</b>" + av(r[0]) + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b><span>📏 " + r[4] + " · ☠️ " + r[3] + "</span></div>"; }).join("") + "</div>";
+    return h + endBar();
+  }
+  if (v.kind === "pong" || v.kind === "tank") {
+    var pg = v.kind === "pong";
+    h += '<div class="role ' + (won ? "win " : "") + 'c pop"><div class="big">' + (v.draw ? "🤝" : won ? "🏆" : pg ? "🏓" : "💥") + "</div><h3>" + (v.draw ? "Durang!" : won ? "Siz yutdingiz!" : "Yutqazdingiz") + '</h3><div class="sm" style="font-size:18px">' + (me ? (pg ? "Hisob: " + me[3] + " : " + me[4] : "Qolgan jon: " + me[3] + " ❤️") : "") + "</div></div>";
+    h += '<div class="card"><b>🏅 Natijalar</b>' + res.map(function (r) { return '<div class="pl-row"><b style="width:26px">' + r[2] + "</b>" + av(r[0]) + '<b style="flex:1">' + esc(r[1]) + (r[0] === S.me ? " (siz)" : "") + "</b><span>" + (pg ? r[3] : r[3] + " ❤️") + "</span></div>"; }).join("") + "</div>";
     return h + endBar();
   }
   if (v.kind === "bomber") {
@@ -34842,6 +36210,238 @@ function rImp(v) {
   return h;
 }
 
+// ================= 6 TA YANGI 2 KISHILIK O'YIN: So'z zanjiri 1v1, Qilich, Buqa-sigir, Pong, Tank (Geografiya = rCup) =================
+// ---------- ✍️ So'z zanjiri 1v1 ----------
+function rChain1(v) {
+  if (v.phase === "over") return simpleOver(v, v.sc, "✍️", " ball");
+  var my = v.turn === S.me, o = v.p.filter(function (u) { return u !== S.me; })[0];
+  var h = '<div class="c">' + timerHtml(v.deadline) + ' <span class="mu sm">· Qolgan navbatlar: siz ' + (v.left[S.me] || 0) + ", raqib " + (v.left[o] || 0) + "</span></div>";
+  h += chipsRow(v, v.sc, function (u) { return u === v.turn ? "✏️" : ""; });
+  h += '<div class="c" style="margin:14px 0"><div class="mu sm">Harf</div><div style="font-size:64px;font-weight:900;line-height:1">' + esc(v.letter.toUpperCase()) + "</div></div>";
+  h += '<div class="card" style="min-height:70px">' + (v.log.length ? v.log.slice().reverse().map(function (l) {
+    return '<div class="pl-row">' + av(l[0]) + '<b style="flex:1">' + (l[1] ? esc(l[1]) : '<span class="mu">⏰ vaqt tugadi</span>') + "</b>" + (l[2] ? '<b style="color:#38d6a0">+' + l[2] + "</b>" : "") + "</div>";
+  }).join("") : '<div class="mu c sm">Birinchi so\'zni ayting!</div>') + "</div>";
+  if (my) h += '<div class="cin" style="padding:0;margin-top:10px"><input id="c1in" data-enter="c1_go" placeholder="«' + esc(v.letter.toUpperCase()) + '» harfidan so\'z..." maxlength="30" autocomplete="off" autocapitalize="none" spellcheck="false"><button data-a="c1_go">➤</button></div><div class="hint">Uzun so\'z (7+ harf) — qo\'shimcha +3 ball</div>';
+  else h += '<div class="hint">Navbat: <b>' + esc(pname(v.turn)) + "</b> yozmoqda...</div>";
+  return h;
+}
+
+// ---------- ⚔️ Qilich dueli ----------
+var SW = {fk: 0, fakeAt: 0, to: 0};
+function rSword(v) {
+  if (v.fk !== SW.fk) { SW.fk = v.fk; SW.fakeAt = Date.now(); if (SW.to) clearTimeout(SW.to); SW.to = setTimeout(function () { if (S.room && S.room.game === "sword") render(); }, 780); }
+  var o = v.p.filter(function (u) { return u !== S.me; })[0];
+  var h = '<div class="sw-sc"><b>' + esc(pname(S.me)) + ' <span>' + (v.sc[S.me] || 0) + '</span></b><i>' + v.round + '-raund</i><b><span>' + (v.sc[o] || 0) + "</span> " + esc(pname(o)) + "</b></div>";
+  if (v.phase === "over") return h + simpleOver(v, v.sc, "⚔️", " raund");
+  var fake = v.phase === "wait" && Date.now() - SW.fakeAt < 700;
+  var cls = v.phase === "go" ? "go" : v.phase === "show" ? "show" : fake ? "fake" : "wait", txt;
+  if (v.phase === "go") txt = "ZARBA! 👊";
+  else if (v.phase === "show") {
+    var l = v.last || {};
+    txt = l.w == null ? "Hech kim bosmadi" : (l.w === S.me ? "🏆 Siz yutdingiz!" : "😔 " + esc(pname(l.w)) + " yutdi") + (l.why === "foul" ? "<small>" + (l.w === S.me ? "Raqib erta bosdi!" : "Siz erta bosdingiz!") + "</small>" : "<small>" + l.ms + " ms</small>");
+  } else txt = fake ? "⚠️ Soxta signal!<small>Bosmang!</small>" : "Kuting... 🤫<small>Signal chiqquncha bosmang</small>";
+  h += '<button class="sw-pad ' + cls + '" ' + (v.phase === "wait" || v.phase === "go" ? 'data-a="sw_hit"' : "disabled") + ">" + txt + "</button>";
+  h += '<div class="hint c">' + v.win + " ta raund yutgan g'olib · erta bossangiz raund raqibga ketadi</div>";
+  return h;
+}
+
+// ---------- 🔢 Buqa va sigir ----------
+function bsList(arr) {
+  if (!arr || !arr.length) return '<div class="mu sm c">—</div>';
+  return arr.map(function (g, i) { return '<div class="bs-r"><span class="mu">' + (i + 1) + '</span><b class="bs-n">' + (g ? esc(g[0]) : "⏰") + "</b><span>" + (g ? "🐂 " + g[1] + "  🐄 " + g[2] : "o'tkazdi") + "</span></div>"; }).join("");
+}
+function rBulls(v) {
+  var o = v.p.filter(function (u) { return u !== S.me; })[0];
+  if (v.phase === "over") {
+    var w = v.winner, h = '<div class="role ' + (w === S.me ? "win " : "") + 'c pop"><div class="big">' + (w ? (w === S.me ? "🏆" : "😔") : "🤝") + "</div><h3>" + (w ? (w === S.me ? "Siz yutdingiz!" : esc(pname(w)) + " yutdi") : "Durang!") + '</h3><div class="sm">Sonlar: siz <b>' + esc(v.sec[S.me] || "?") + "</b> · raqib <b>" + esc(v.sec[o] || "?") + "</b></div></div>";
+    h += '<div class="card"><b>Sizning taxminlaringiz</b>' + bsList(v.g) + "</div>";
+    return h + endBar();
+  }
+  if (v.phase === "set") {
+    var done = v.set.indexOf(S.me) >= 0;
+    return '<div class="c">' + timerHtml(v.deadline) + '</div><div class="banner c">🔢 4 ta <b>har xil</b> raqamdan iborat sonni o\'ylang (masalan 7032)</div>' + (done ? '<div class="role win c"><div class="big">✅</div><h3>Sizning soningiz: ' + esc(v.mine) + '</h3><div class="sm">Raqibni kuting...</div></div>' : '<div class="cin" style="padding:0"><input id="bsin" data-enter="bs_set" inputmode="numeric" maxlength="4" placeholder="4 xonali son" autocomplete="off"><button data-a="bs_set">✔</button></div><div class="hint">Vaqt tugasa — tasodifiy son qo\'yiladi.</div>');
+  }
+  var my = v.turn === S.me;
+  var h2 = '<div class="c">' + timerHtml(v.deadline) + ' <span class="mu sm">· Sizning soningiz: <b>' + esc(v.mine || "?") + "</b> · urinish: " + v.g.length + "/" + v.lim + "</span></div>";
+  h2 += '<div class="banner c">' + (my ? "🎯 <b>Sizning navbatingiz</b> — raqib sonini toping" : "⏳ <b>" + esc(pname(v.turn)) + "</b> taxmin qilmoqda") + "</div>";
+  if (my) h2 += '<div class="cin" style="padding:0"><input id="bsin" data-enter="bs_go" inputmode="numeric" maxlength="4" placeholder="4 xonali taxmin" autocomplete="off"><button data-a="bs_go">➤</button></div>';
+  h2 += '<div class="bs-cols"><div class="card"><b>Siz → raqib</b>' + bsList(v.g) + '</div><div class="card"><b>Raqib → siz</b>' + bsList(v.og) + "</div></div>";
+  h2 += '<div class="hint">🐂 = raqam ham, joyi ham to\'g\'ri · 🐄 = raqam bor, joyi boshqa</div>';
+  return h2;
+}
+
+// ---------- 🏓 Ping-pong ----------
+function pnDraw(now) {
+  var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, P = rtPair(), M = BT.map;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#0a0f1c"; c.fillRect(0, 0, w, h);
+  if (!P) { btText(c, "Yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
+  var s = Math.min((w - 12) / M.W, (h - 64) / M.H), fl = BT.flip, myI = M.idx[M.me], ox = (w - M.W * s) / 2, oy = (h - M.H * s) / 2 + 6;
+  BT.pnL = {ox: ox, w: M.W * s};
+  var X = function (x) { return ox + (fl ? M.W - x : x) * s; }, Y = function (y) { return oy + (fl ? M.H - y : y) * s; };
+  var L = P.last, A = P.a, B = P.b || P.a, f = P.f;
+  var bx = A.b[0] + (B.b[0] - A.b[0]) * f, by = A.b[1] + (B.b[1] - A.b[1]) * f;
+  if (Math.hypot(B.b[0] - A.b[0], B.b[1] - A.b[1]) > 160) { bx = B.b[0]; by = B.b[1]; }
+  var p0 = A.p[0] + (B.p[0] - A.p[0]) * f, p1 = A.p[1] + (B.p[1] - A.p[1]) * f;
+  c.fillStyle = "#101a30"; btRR(c, ox, oy, M.W * s, M.H * s, 14); c.fill(); c.strokeStyle = "rgba(255,255,255,.18)"; c.lineWidth = 2; c.stroke();
+  c.setLineDash([10, 8]); c.beginPath(); c.moveTo(ox + 6, oy + M.H * s / 2); c.lineTo(ox + M.W * s - 6, oy + M.H * s / 2); c.stroke(); c.setLineDash([]);
+  var sc = L.sc; btText(c, String(sc[1 - myI]), ox + M.W * s / 2, oy + M.H * s * 0.25, 64, "rgba(255,255,255,.13)", "center", true); btText(c, String(sc[myI]), ox + M.W * s / 2, oy + M.H * s * 0.75, 64, "rgba(255,255,255,.13)", "center", true);
+  [[p0, M.H - M.py, 0], [p1, M.py, 1]].forEach(function (q) {
+    var mine = q[2] === myI; c.fillStyle = mine ? "#7cf0c4" : "#ff8a8a"; btRR(c, X(q[0]) - M.pw * s / 2, Y(q[1]) - M.ph * s / 2, M.pw * s, M.ph * s, 6 * s); c.fill();
+  });
+  if (L.sv > 0 || L.tm < 0) c.globalAlpha = 0.55;
+  c.fillStyle = "#fff"; c.shadowColor = "#7aa8ff"; c.shadowBlur = 14; c.beginPath(); c.arc(X(bx), Y(by), M.br * s, 0, 6.3); c.fill(); c.shadowBlur = 0; c.globalAlpha = 1;
+  btText(c, "Siz: " + sc[myI] + "   Raqib: " + sc[1 - myI] + "   · tezlik " + L.sp, w / 2, 16, 12, "#cfd6e6", "center", true);
+  if (now - BT.goalAt < 1200) { var mine = BT.goalTeam === myI; btText(c, mine ? "🎯 Ochko!" : "😬 Ochko yedingiz", w / 2, h / 2, 26, mine ? "#9cf3d4" : "#ff9d9d", "center", true); }
+  else if (L.tm < 0) { btText(c, String(Math.ceil(-L.tm)), w / 2, h / 2, 70, "#fff", "center", true); btText(c, "Barmoq bilan ketkani suring", w / 2, h / 2 + 48, 13, "#ffe27a", "center", true); }
+  else if (L.sv > 0) btText(c, "Tayyor!", w / 2, h / 2 - 40, 20, "#ffe27a", "center", true);
+}
+function pnInput() {
+  var I = BT.inp, K = BT.keys, M = BT.map, j = BT.joyL || BT.joyR, L = BT.pnL;
+  if (BT.pt == null) BT.pt = 0.5;
+  if (L) {
+    if (j) BT.pt = Math.max(0, Math.min(1, (j.x - L.ox) / L.w));
+    else if (BT.mouse) BT.pt = Math.max(0, Math.min(1, (BT.mouse.x - L.ox) / L.w));
+  }
+  if (K.KeyA || K.ArrowLeft) BT.pt = Math.max(0, BT.pt - 0.03); if (K.KeyD || K.ArrowRight) BT.pt = Math.min(1, BT.pt + 0.03);
+  var t = BT.flip ? 1 - BT.pt : BT.pt;
+  I.x = 0; I.y = 0; I.f = 0; I.a = Math.round(t * 1000) / 1000;
+}
+
+// ---------- 🚢 Tank jangi ----------
+function tkDraw(now) {
+  var c = BT.ctx, dpr = BT.dpr, w = BT.cw, h = BT.ch, P = rtPair(), M = BT.map;
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.fillStyle = "#0b1210"; c.fillRect(0, 0, w, h);
+  if (!P) { btText(c, "Maydon yuklanmoqda...", w / 2, h / 2, 16, "#fff", "center"); return; }
+  var s = Math.min((w - 12) / M.W, (h - 120) / M.H), fl = BT.flip, ox = (w - M.W * s) / 2, oy = 36;
+  var X = function (x) { return ox + (fl ? M.W - x : x) * s; }, Y = function (y) { return oy + (fl ? M.H - y : y) * s; };
+  var L = P.last, A = P.a, B = P.b || P.a, f = P.f;
+  c.fillStyle = "#1f3a26"; btRR(c, ox, oy, M.W * s, M.H * s, 10); c.fill(); c.strokeStyle = "rgba(255,255,255,.25)"; c.lineWidth = 3; c.stroke();
+  c.strokeStyle = "rgba(255,255,255,.06)"; c.lineWidth = 1; c.beginPath(); for (var gx = 0; gx <= M.W; gx += 40) { c.moveTo(X(gx), oy); c.lineTo(X(gx), oy + M.H * s); } for (var gy = 0; gy <= M.H; gy += 40) { c.moveTo(ox, Y(gy)); c.lineTo(ox + M.W * s, Y(gy)); } c.stroke();
+  M.walls.forEach(function (q) { var x1 = X(q[0]), x2 = X(q[0] + q[2]), y1 = Y(q[1]), y2 = Y(q[1] + q[3]); var rx = Math.min(x1, x2), ry = Math.min(y1, y2); c.fillStyle = "#3d4660"; c.fillRect(rx, ry, Math.abs(x2 - x1), Math.abs(y2 - y1)); c.fillStyle = "#59638a"; c.fillRect(rx + 2, ry + 2, Math.abs(x2 - x1) - 4, Math.abs(y2 - y1) - 5); });
+  var tb = {}; A.ts.forEach(function (r) { tb[r[0]] = {u: r[0], x: r[1], y: r[2], hp: r[3], a: r[4], rl: r[5]}; });
+  if (P.b) P.b.ts.forEach(function (r) { var o = tb[r[0]]; if (o) { o.x += (r[1] - o.x) * f; o.y += (r[2] - o.y) * f; o.a = rtLerpAng(o.a, r[4], f); o.hp = r[3]; o.rl = r[5]; } });
+  c.fillStyle = "#ffd75a"; L.bl.forEach(function (b) { c.beginPath(); c.arc(X(b[0]), Y(b[1]), Math.max(2.5, 3.2 * s), 0, 6.3); c.fill(); });
+  Object.keys(tb).forEach(function (k) {
+    var t = tb[k], px = X(t.x), py = Y(t.y), R = M.R * s, ang = t.a + (fl ? Math.PI : 0), mine = t.u === M.me;
+    if (t.hp <= 0) { c.font = Math.floor(R * 2) + "px sans-serif"; c.textAlign = "center"; c.textBaseline = "middle"; c.fillText("💥", px, py); return; }
+    c.fillStyle = "rgba(0,0,0,.3)"; c.beginPath(); c.ellipse(px + 2, py + 3, R, R * 0.9, 0, 0, 6.3); c.fill();
+    c.fillStyle = colorOf(t.u); c.strokeStyle = mine ? "#fff" : "rgba(0,0,0,.6)"; c.lineWidth = mine ? 3 : 2; btRR(c, px - R, py - R * 0.85, R * 2, R * 1.7, 5); c.fill(); c.stroke();
+    c.strokeStyle = "#222"; c.lineWidth = Math.max(4, 5 * s); c.lineCap = "round"; c.beginPath(); c.moveTo(px, py); c.lineTo(px + Math.cos(ang) * (R + 10 * s), py + Math.sin(ang) * (R + 10 * s)); c.stroke(); c.lineCap = "butt";
+    c.fillStyle = "#222"; c.beginPath(); c.arc(px, py, R * 0.5, 0, 6.3); c.fill();
+    if (mine) { BT.tkMe = {x: px, y: py}; if (t.rl < 1) { c.strokeStyle = "#ffd75a"; c.lineWidth = 3; c.beginPath(); c.arc(px, py, R + 5, -Math.PI / 2, -Math.PI / 2 + 6.283 * t.rl); c.stroke(); } }
+  });
+  var me = tb[M.me], en = null; Object.keys(tb).forEach(function (k) { if (+k !== M.me) en = tb[k]; });
+  var hp = function (n) { var r = ""; for (var i = 0; i < 3; i++) r += i < n ? "❤️" : "🖤"; return r; };
+  btText(c, "Siz " + hp(me ? me.hp : 0), 10, 16, 13, "#9cf3d4", "left", true); btText(c, (en ? hp(en.hp) : "") + " Raqib", w - 10, 16, 13, "#ff9d9d", "right", true); btText(c, "⏱ " + rtMMSS(L.lf), w / 2, 16, 13, "#cfd6e6", "center", true);
+  btJoys(c, w, h, ["haydash", "🎯 OT"]);
+  if (L.tm < 0) { btText(c, String(Math.ceil(-L.tm)), w / 2, h * 0.45, 70, "#fff", "center", true); btText(c, "O'ng barmoq — nishon va o't ochish. Snaryad devordan qaytadi!", w / 2, h * 0.45 + 46, 12, "#ffe27a", "center", true); }
+}
+function tkInput() {
+  var I = BT.inp, K = BT.keys, mx = 0, my = 0, j = BT.joyL, jr = BT.joyR, fs = BT.flip ? -1 : 1, a = I.a, f = 0;
+  if (j) { var dx = j.x - j.ox, dy = j.y - j.oy, l = Math.hypot(dx, dy); if (l > 8) { var k = Math.min(1, l / 52); mx = dx / l * k; my = dy / l * k; } }
+  if (K.KeyA || K.ArrowLeft) mx -= 1; if (K.KeyD || K.ArrowRight) mx += 1; if (K.KeyW || K.ArrowUp) my -= 1; if (K.KeyS || K.ArrowDown) my += 1;
+  var l2 = Math.hypot(mx, my); if (l2 > 1) { mx /= l2; my /= l2; }
+  if (jr) { var ax = jr.x - jr.ox, ay = jr.y - jr.oy, al = Math.hypot(ax, ay); if (al > 10) a = Math.atan2(ay, ax) + (BT.flip ? Math.PI : 0); if (al > 24) f = 1; }
+  else if (BT.mouse && BT.tkMe) { a = Math.atan2(BT.mouse.y - BT.tkMe.y, BT.mouse.x - BT.tkMe.x) + (BT.flip ? Math.PI : 0); if (BT.mfire) f = 1; }
+  else if (!BT.joyR && (mx || my) && !BT.mouse) a = Math.atan2(my, mx) + (BT.flip ? Math.PI : 0);
+  if (K.Space) f = 1;
+  I.x = Math.round(mx * fs * 100) / 100; I.y = Math.round(my * fs * 100) / 100; I.a = Math.round(a * 100) / 100; I.f = f;
+}
+
+// ================= YANGI O'YINLAR (1-bosqich): Blackjack, Million, Emoji topishmoq, Jumboq poygasi =================
+// ---------- ♠️ Blackjack ----------
+function rBj(v) {
+  var h = '<div class="c">' + (v.phase !== "over" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + Math.min(v.round, v.of) + "/" + v.of + "-qo'l</span></div>";
+  if (v.phase === "over") return h + simpleOver(v, v.chips, "♠️", " 🪙", v.win);
+  var me = v.part && v.part.indexOf(S.me) >= 0, show = v.phase === "show";
+  if (v.phase === "play" || show) {
+    h += '<div class="bj-dl"><div class="mu sm c">Diler' + (v.dv != null ? " · <b>" + v.dv + "</b>" : "") + '</div><div class="bj-cards">' + (v.dealer || []).map(function (c) { return pkCard(c); }).join("") + "</div></div>";
+  }
+  h += '<div class="pk-pl" style="grid-template-columns:1fr">' + v.p.map(function (u) {
+    var inr = v.part && v.part.indexOf(u) >= 0, hd = (v.hand && v.hand[u]) || [], hv = v.hv && v.hv[u], r = v.res && v.res[u];
+    var st = !inr ? "" : r ? ({bust: "💥 Oshib ketdi", bj: "🎉 Blackjack!", win: "✅ Yutdi", push: "🤝 Durang", lose: "❌ Yutqazdi"}[r[0]] + (r[1] ? " (" + (r[1] > 0 ? "+" : "") + r[1] + ")" : "")) : v.done && v.done.indexOf(u) >= 0 ? (hv > 21 ? "💥 Oshdi" : "✋ To'xtadi") : u === v.turn ? "🎯 Navbat" : "";
+    return '<div class="pk-p' + (u === v.turn ? " turn" : "") + (u === S.me ? " me" : "") + (inr ? "" : " fold") + '">' + av(u) + '<div style="flex:1;min-width:0"><b>' + esc(pname(u)) + '</b><div class="sm">🪙 ' + (v.chips[u] || 0) + ((v.bet && v.bet[u]) ? " · garov <b>" + v.bet[u] + "</b>" : "") + (st ? " · " + st : "") + "</div></div>" +
+      (hd.length ? '<div class="bj-cards" style="flex-basis:100%">' + hd.map(function (c) { return pkCard(c); }).join("") + '<b class="bj-v">' + hv + "</b></div>" : "") + "</div>";
+  }).join("") + "</div>";
+  if (v.phase === "bet") {
+    if (me && !(v.bet && v.bet[S.me])) h += '<div class="banner c">Garov qo\'ying</div><div class="pk-act">' + v.bets.map(function (b) { return '<button class="btn' + (b > v.chips[S.me] ? " sec" : "") + '" data-a="bj_bet" data-x="' + b + '"' + (b > v.chips[S.me] ? " disabled" : "") + ">🪙 " + b + "</button>"; }).join("") + '</div><div class="hint">Vaqt tugasa — eng kichik garov qo\'yiladi.</div>';
+    else h += '<div class="hint">' + (me ? "✅ Garov qabul qilindi. Boshqalarni kuting..." : "Siz bu qo'lda o'ynamaysiz (chip yetarli emas)") + "</div>";
+  } else if (v.phase === "play") {
+    if (v.turn === S.me) {
+      var hd2 = v.hand[S.me] || [];
+      h += '<div class="pk-act"><button class="btn" data-a="bj_h">🃏 Karta</button><button class="btn sec" data-a="bj_s">✋ To\'xtash</button>' + (hd2.length === 2 && v.chips[S.me] >= v.bet[S.me] ? '<button class="btn warn" data-a="bj_d">✖2 Ikkilash</button>' : "") + "</div>";
+    } else h += '<div class="hint">Navbat: <b>' + esc(pname(v.turn)) + "</b></div>";
+  }
+  return h;
+}
+
+// ---------- 💰 Kim million yutadi ----------
+function mlMoney(n) { return n >= 1000000 ? "1 000 000" : String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " "); }
+function rMil(v) {
+  var h = '<div class="c">' + (v.phase === "q" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + Math.min(v.i, 15) + "/15-savol</span></div>";
+  if (v.phase === "over") {
+    var rank = v.p.slice().sort(function (a, b) { return (v.fin[b] || 0) - (v.fin[a] || 0); }), top = v.fin[rank[0]] || 0;
+    h += '<div class="role win c pop"><div class="big">' + (top >= 1000000 ? "💰" : "🏆") + "</div><h3>" + (top > 0 ? esc(pname(rank[0])) + " g'olib!" : "Hech kim yutmadi") + '</h3><div class="sm">' + mlMoney(top) + " 🪙</div></div>";
+    h += '<div class="card">' + rank.map(function (u, i) { return '<div class="pl-row"><b style="width:24px">' + (i + 1) + "</b>" + av(u) + '<b style="flex:1">' + esc(pname(u)) + (u === S.me ? " (siz)" : "") + "</b><b>" + mlMoney(v.fin[u] || 0) + "</b></div>"; }).join("") + "</div>";
+    return h + endBar();
+  }
+  var out = v.out[S.me] !== undefined, myl = v.lvl[S.me] || 0;
+  h += '<div class="ml-lad">' + [14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0].map(function (k) {
+    var cur = k === v.i - 1 && v.phase !== "over";
+    return '<span class="ml-s' + (cur ? " cur" : "") + (k < myl ? " done" : "") + (v.safe.indexOf(k) >= 0 ? " safe" : "") + '">' + mlMoney(v.ladder[k]) + "</span>";
+  }).join("") + "</div>";
+  h += '<div class="score" style="flex-wrap:wrap;justify-content:center">' + v.p.map(function (u) { var o = v.out[u] === false; return '<div class="sc' + (u === S.me ? " me" : "") + '" style="' + (o ? "opacity:.5;text-decoration:line-through" : "") + '">' + esc(pname(u)) + " · " + (v.lvl[u] ? mlMoney(v.ladder[v.lvl[u] - 1]) : "0") + "</div>"; }).join("") + "</div>";
+  h += '<div class="cup-cat">' + esc(v.cat) + '</div><div class="td-task">' + esc(v.q) + "</div>";
+  var hint = v.hint || {}, removed = hint.f || [];
+  h += '<div class="cup-o">' + v.opts.map(function (o, k) {
+    var cls = "";
+    if (v.phase === "show") cls = k === v.ans ? " ok" : (v.mine === k ? " bad" : " dim"); else if (v.mine === k) cls = " sel";
+    var rm = removed.indexOf(k) >= 0 && v.phase === "q";
+    return '<button class="cup-b' + cls + '" data-a="ml_ans" data-k="' + k + '"' + (v.phase !== "q" || v.mine != null || out || rm ? " disabled" : "") + ' style="' + (rm ? "opacity:.25" : "") + '"><span>' + "ABCD".charAt(k) + ". " + (rm ? "" : esc(o)) + "</span>" + (hint.a && v.phase === "q" ? '<em style="color:#ffd54a">' + hint.a[k] + "%</em>" : "") + "</button>";
+  }).join("") + "</div>";
+  if (v.phase === "q") {
+    if (out) h += '<div class="hint">Siz o\'yindan chiqdingiz. Kafolatlangan yutuq: <b>' + mlMoney(v.fin[S.me] || 0) + "</b> 🪙 — boshqalarni kuzating.</div>";
+    else {
+      var ll = v.ll || {};
+      h += '<div class="pk-act" style="margin-top:8px"><button class="btn sec" data-a="ml_ll" data-k="f"' + (ll.f || v.mine != null ? " disabled" : "") + '>✂️ 50/50</button><button class="btn sec" data-a="ml_ll" data-k="a"' + (ll.a || v.mine != null ? " disabled" : "") + '>👥 Zal</button><button class="btn sec" data-a="ml_ll" data-k="t"' + (ll.t || v.mine != null ? " disabled" : "") + ">📞 Do'st</button></div>";
+      if (hint.t != null) h += '<div class="banner c">📞 Do\'stingiz: «<b>' + "ABCD".charAt(hint.t) + "</b>» javobi to'g'ri deb o'ylayman</div>";
+      h += '<div class="hint">' + (v.mine != null ? "✅ Javob qabul qilindi. Kutilmoqda: " + (v.p.length - v.done.length - Object.keys(v.out).length) + " kishi" : "Har bir maslahatni faqat bir marta ishlatish mumkin") + "</div>";
+    }
+  } else h += '<div class="banner c">' + (out && v.out[S.me] === false ? "❌ Noto'g'ri — yutug'ingiz: " + mlMoney(v.fin[S.me] || 0) + " 🪙" : v.mine === v.ans ? "✅ To'g'ri!" : "⏱ Vaqt tugadi") + "</div>";
+  return h;
+}
+
+// ---------- 🎬 Emoji topishmoq ----------
+function rEmoji(v) {
+  var h = '<div class="c">' + (v.phase === "q" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + Math.min(v.i, v.n) + "/" + v.n + "</span></div>";
+  if (v.phase === "over") return h + simpleOver(v, v.sc, "🎬", " ball");
+  h += chipsRow(v, v.sc, function (u) { return v.solved && v.solved[u] ? "✅" : ""; });
+  h += '<div class="cup-cat c">' + esc(v.cat) + '</div><div class="em-big">' + esc(v.em) + "</div>";
+  if (v.phase === "q") {
+    h += '<div class="em-pat">' + v.len.map(function (n, i) { var s = ""; for (var k = 0; k < n; k++) s += (i === 0 && k === 0 && v.first) ? v.first + " " : "_ "; return s; }).join('&nbsp;&nbsp;') + "</div>";
+    if (v.mine) h += '<div class="role win c"><div class="big">✅</div><h3>To\'g\'ri! +' + v.solved[S.me] + '</h3><div class="sm">Boshqalarni kuting...</div></div>';
+    else h += '<div class="cin" style="padding:0"><input id="emin" data-enter="em_go" placeholder="Nima bu?" maxlength="40" autocomplete="off" spellcheck="false"><button data-a="em_go">➤</button></div><div class="hint">Tez topsangiz — ko\'proq ball. Birinchi topgan +30 bonus oladi. Harflar soni ko\'rsatilgan.</div>';
+  } else h += '<div class="banner c">Javob: <b>' + esc(v.answer) + "</b></div>";
+  return h;
+}
+
+// ---------- 🧩 Jumboq poygasi ----------
+var PZ = {key: "", st: null, mv: [], sent: false};
+function pzCount(st) { var c = 0; for (var i = 0; i < 8; i++) if (st[i] === i + 1) c++; return c + (st[8] === 0 ? 1 : 0); }
+function rPuzzle(v) {
+  var h = '<div class="c">' + (v.phase === "play" ? timerHtml(v.deadline) : "") + ' <span class="mu sm">· ' + v.round + "/" + v.of + "-raund</span></div>";
+  if (v.phase === "over") return h + simpleOver(v, v.sc, "🧩", " ball");
+  var key = v.round + ":" + (v.st || []).join("");
+  if (v.st && PZ.key !== key) PZ = {key: key, st: v.st.slice(), mv: [], sent: false};
+  h += chipsRow(v, v.sc, function (u) { var i = v.order.indexOf(u); return i >= 0 ? "🏁" + (i + 1) : ""; });
+  h += '<div class="pk-pl">' + v.p.filter(function (u) { return u !== S.me; }).map(function (u) { var pr = v.prog[u] || 0; return '<div class="pk-p"><div style="flex:1"><b>' + esc(pname(u)) + '</b><div class="im-bar" style="height:12px;margin:4px 0 0"><div style="width:' + Math.round(pr / 9 * 100) + '%"></div></div></div></div>'; }).join("") + "</div>";
+  var st = PZ.st || v.st, done = v.order.indexOf(S.me) >= 0;
+  h += '<div class="pz-b">' + st.map(function (t, i) { return t ? '<button class="pz-t" data-a="pz_t" data-i="' + i + '"' + (v.phase !== "play" || done ? " disabled" : "") + ">" + t + "</button>" : '<div class="pz-e"></div>'; }).join("") + "</div>";
+  h += '<div class="hint">' + (done ? "🏁 Siz yechdingiz! +" + (v.gain[S.me] || 0) + " ball" : v.phase === "show" ? "Raund tugadi" : "Raqamlarni 1 dan 8 gacha, oxirgi katak bo'sh bo'lsin. Yurishlar: " + PZ.mv.length) + "</div>";
+  return h;
+}
+
+/*__EXT_JS__*/
 // ---------------- 3D: barmoq bilan egilish ----------------
 document.addEventListener("pointermove", function (e) {
   var t = e.target.closest && e.target.closest(".role"); if (!t) return;
@@ -34854,6 +36454,7 @@ function act(o) { o.t = "act"; send(o); buzz(); }
 document.addEventListener("click", function (e) {
   var b = e.target.closest("[data-a]"); if (!b || b.disabled) return;
   var a = b.getAttribute("data-a"), d = function (k) { return b.getAttribute("data-" + k); };
+  if (a.indexOf("mf_") === 0) { if (typeof mfClick === "function") mfClick(a, b); return; }
   switch (a) {
     case "new": S.sheet = d("g"); showSheet(d("g")); break;
     case "create": closeSheet(); send({t: "create", g: d("g")}); break;
@@ -34901,6 +36502,29 @@ document.addEventListener("click", function (e) {
     case "im_say": var ims = $("#imsay"); if (ims && ims.value.trim()) { act({a: "say", x: ims.value}); ims.value = ""; } break;
     case "im_ready": act({a: "ready"}); break;
     case "im_vote": act({a: "vote", w: +d("u")}); break;
+    case "c1_go": var c1 = $("#c1in"); if (c1 && c1.value.trim()) { act({a: "word", x: c1.value}); c1.value = ""; } break;
+    case "sw_hit": act({a: "hit"}); buzz && buzz(); break;
+    case "bs_set": var bs = $("#bsin"); if (bs && bs.value.trim()) { act({a: "set", x: bs.value}); } break;
+    case "bs_go": var bg = $("#bsin"); if (bg && bg.value.trim()) { act({a: "guess", x: bg.value}); bg.value = ""; } break;
+    case "bj_bet": act({a: "bet", x: +d("x")}); break;
+    case "bj_h": act({a: "hit"}); break;
+    case "bj_s": act({a: "stand"}); break;
+    case "bj_d": act({a: "double"}); break;
+    case "ml_ans": act({a: "ans", k: +d("k")}); break;
+    case "ml_ll": act({a: "ll", k: d("k")}); break;
+    case "em_go": var em = $("#emin"); if (em && em.value.trim()) { act({a: "guess", x: em.value}); em.value = ""; } break;
+    case "pz_t":
+      if (PZ.st && !PZ.sent) {
+        var pi = +d("i"), pz = PZ.st.indexOf(0), pr = Math.floor(pi / 3), pc = pi % 3, zr = Math.floor(pz / 3), zc = pz % 3;
+        if (Math.abs(pr - zr) + Math.abs(pc - zc) === 1) {
+          var pb = pzCount(PZ.st); PZ.st[pz] = PZ.st[pi]; PZ.st[pi] = 0; PZ.mv.push(pi); buzz && buzz();
+          var pa = pzCount(PZ.st);
+          if (pa !== pb) act({a: "prog", c: pa});
+          if (pa === 9) { PZ.sent = true; act({a: "done", mv: PZ.mv}); }
+          render();
+        }
+      }
+      break;
     case "bt_pick": if (BT) BT.pk = 1; break;
     case "bt_spec": if (BT) { BT.hide = true; btOverlay(S.view); } break;
     case "bt_next": if (BT) BT.sw = 1; break;
@@ -35030,6 +36654,7 @@ trayInit(); connect(); render();
 })();
 </script></body></html>
 """
+HUB_HTML = HUB_HTML.replace("/*__EXT_JS__*/", HUB_EXT_JS).replace("/*__EXT_CSS__*/", HUB_EXT_CSS)
 
 # ===================== 🎮 O'YINLAR MARKAZI — bot va veb =====================
 def get_hubapp_url(bot_id, room: str = "") -> str:
@@ -35050,6 +36675,15 @@ def hub_find_bot(bot_id):
         if info.get("id") == bid and info.get("type") == "hub":
             return token, info
     return None, None
+
+
+async def hub_mapgeo(request):
+    if not _mapgame:
+        return web.Response(status=404)
+    resp = web.Response(body=_mapgame.geo_json_bytes(), content_type="application/json",
+                        headers={"Cache-Control": "public, max-age=86400"})
+    resp.enable_compression()
+    return resp
 
 
 async def hub_page(request):
@@ -38457,6 +40091,7 @@ async def start_web_server():
     app.router.add_get("/api/pub/ob/photo", pub_ob_photo)
     app.router.add_get("/city", city_page)
     app.router.add_get("/hub", hub_page)
+    app.router.add_get("/hub/mapgeo.json", hub_mapgeo)
     app.router.add_get("/ws/hub", hub_ws)
     app.router.add_post("/api/city/act", city_api)
     app.router.add_get("/shop", shop_page)
