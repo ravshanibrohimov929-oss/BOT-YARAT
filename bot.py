@@ -221,10 +221,11 @@ def anim_active() -> bool:
     return bool(data.get("anim_enabled")) and bool(data.get("anim_emojis"))
 
 
-def anim_transform_markup(markup):
+def anim_transform_markup(markup, emojis=None):
     """Inline tugma matnining boshidagi oddiy emojini animatsiyali (custom) emoji ikonkasiga almashtiradi.
-    O'zgarish bo'lmasa None qaytaradi."""
-    emojis = data.get("anim_emojis") or {}
+    O'zgarish bo'lmasa None qaytaradi. emojis berilmasa — umumiy kutubxona ishlatiladi."""
+    if emojis is None:
+        emojis = data.get("anim_emojis") or {}
     keys = sorted(emojis, key=len, reverse=True)
     changed = False
     rows = []
@@ -318,10 +319,11 @@ async def anim_fetch_flags(bot, ids: list) -> dict:
 _ANIM_SKIP_TAGS = ("tg-emoji", "code", "pre", "a")
 
 
-def anim_transform_text(text: str):
+def anim_transform_text(text: str, emojis=None):
     """HTML matndagi saqlangan oddiy emojilarni <tg-emoji> (animatsiyali) bilan almashtiradi.
     <code>, <pre>, <a> va mavjud <tg-emoji> ichiga tegmaydi. O'zgarish bo'lmasa None."""
-    emojis = data.get("anim_emojis") or {}
+    if emojis is None:
+        emojis = data.get("anim_emojis") or {}
     if not text or not emojis:
         return None
     keys = sorted(emojis, key=len, reverse=True)
@@ -583,19 +585,21 @@ _kino_anim_off = {}   # bot tokeni -> shu vaqtgacha (timestamp) animatsiyasiz yu
 
 
 async def kino_anim_middleware(make_request, bot, method):
-    """Kino (media) botlari xabarlariga animatsiyali emoji qo'shadi: matn/izohdagi saqlangan emojilar -> <tg-emoji>,
+    """Kino (media) botlari xabarlariga animatsiyali emoji qo'shadi (har bir botning o'z kutubxonasi: info["anim_emojis"],
+    admin «📝 Matnlar → ✨ Animatsiyali emoji» bo'limida yoqadi): matn/izohdagi saqlangan emojilar -> <tg-emoji>,
     inline tugma boshidagi emoji -> icon_custom_emoji_id. Telegram rad etsa (bot egasida Premium yo'q),
     asl xabar yuboriladi va shu bot uchun 10 daqiqa animatsiya o'chib turadi. Menyu (reply) tugmalariga tegilmaydi."""
     full = None
     try:
         tok = getattr(bot, "token", "")
         info = (data.get("bots") or {}).get(tok) or {}
-        if (anim_active() and not info.get("anim_off")
+        lib = info.get("anim_emojis") or {}
+        if (info.get("anim_on") and lib
                 and datetime.now().timestamp() >= _kino_anim_off.get(tok, 0.0)):
             upd = {}
             mk = getattr(method, "reply_markup", None)
             if isinstance(mk, InlineKeyboardMarkup):
-                am = anim_transform_markup(mk)
+                am = anim_transform_markup(mk, lib)
                 if am is not None:
                     upd["reply_markup"] = am
             if hasattr(method, "parse_mode") and not getattr(method, "entities", None) and not getattr(method, "caption_entities", None):
@@ -604,7 +608,7 @@ async def kino_anim_middleware(make_request, bot, method):
                     for field in ("text", "caption"):
                         val = getattr(method, field, None)
                         if isinstance(val, str):
-                            nv = anim_transform_text(val)
+                            nv = anim_transform_text(val, lib)
                             if nv is not None:
                                 upd[field] = nv
             if upd:
@@ -1792,6 +1796,10 @@ class KinoPromoUse(StatesGroup):
 
 class KinoViewsQ(StatesGroup):
     query = State()
+
+
+class KinoAnimAdd(StatesGroup):
+    waiting = State()
 
 
 class KinoAiSearch(StatesGroup):
@@ -10359,6 +10367,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
             [KeyboardButton(text="🔔 Yangi kontent bildirishnomasi"), KeyboardButton(text="🛠 Texnik tanaffus")],
             [KeyboardButton(text="📅 Avtomatik hisobot"), KeyboardButton(text="🌐 Til")],
             [KeyboardButton(text="🔘 Film tagidagi tugmalar"), KeyboardButton(text="📝 Tavsif yo'q matni")],
+            [KeyboardButton(text="✨ Animatsiyali emoji")],
             [KeyboardButton(text="◀️ Orqaga")],
         ], resize_keyboard=True)
 
@@ -13924,6 +13933,148 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         save_data()
         status = "✅ Yoqildi (mijozlar botdan foydalana olmaydi)" if info["maintenance_mode"] else "❌ O'chirildi"
         await message.answer(f"🛠 Texnik tanaffus: {status}")
+
+    # ---------- ✨ Animatsiyali emoji (har bir kino botning o'z kutubxonasi) ----------
+    def kanim_text() -> str:
+        lib = info.get("anim_emojis") or {}
+        on = bool(info.get("anim_on"))
+        return (
+            "✨ <b>Animatsiyali emoji</b>\n\n"
+            f"📚 Saqlangan emojilar: <b>{len(lib)}</b>\n"
+            f"🔘 Holati: {'✅ yoqilgan' if on else '❌ o`chiq'}\n\n"
+            "Yoqilganda botning xabarlari va inline tugmalaridagi oddiy emoji shu animatsiyali emoji bilan almashadi.\n\n"
+            "⚠️ Telegram qoidasi: animatsiyali emoji faqat <b>bot egasida Telegram Premium</b> bo'lsa ishlaydi. "
+            "Premium bo'lmasa, bot xabarni oddiy emoji bilan yuboraveradi."
+        ).replace("`", "'")
+
+    def kanim_kb():
+        on = bool(info.get("anim_on"))
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="➕ Emoji qo'shish", callback_data="kanim_add")],
+            [InlineKeyboardButton(text="📋 Emojilar ro'yxati", callback_data="kanim_list")],
+            [InlineKeyboardButton(text="🔴 O'chirish" if on else "🟢 Yoqish", callback_data="kanim_toggle")],
+            [InlineKeyboardButton(text="🗑 Hammasini tozalash", callback_data="kanim_clear")],
+        ])
+
+    @dp.message(F.text == "✨ Animatsiyali emoji")
+    async def kanim_panel(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await state.clear()
+        await message.answer(kanim_text(), reply_markup=kanim_kb())
+
+    @dp.callback_query(F.data == "kanim_add")
+    async def kanim_add_cb(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        await state.set_state(KinoAnimAdd.waiting)
+        await callback.message.answer(
+            "✨ Animatsiyali (Premium) emojilar bor istalgan matnni yuboring.\n\n"
+            "Yoki emoji to'plami havolasini yuboring: <code>t.me/addemoji/...</code>\n\n"
+            "ℹ️ Oddiy (harakatsiz) emojilar saqlanmaydi. Bekor qilish: /bekor"
+        )
+        await callback.answer()
+
+    @dp.message(KinoAnimAdd.waiting)
+    async def kanim_add_process(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        text = message.text or message.caption or ""
+        if text.strip().lower() in ("/bekor", "/cancel"):
+            await state.clear()
+            await message.answer("❌ Bekor qilindi.")
+            return
+        cands = []      # (asl emoji, id, override)
+        flags = {}
+        for ent in (message.entities or message.caption_entities or []):
+            if ent.type == "custom_emoji" and ent.custom_emoji_id:
+                base = _anim_norm(ent.extract_from(text))
+                if base:
+                    cands.append((base, ent.custom_emoji_id, True))
+        for name in re.findall(r"(?:t\.me|telegram\.me)/addemoji/([A-Za-z0-9_]+)", text):
+            try:
+                st = await message.bot.get_sticker_set(name)
+            except Exception:
+                await message.answer(f"❌ To'plam topilmadi: {html_escape(name)}")
+                continue
+            for sk in st.stickers:
+                base = _anim_norm(sk.emoji or "")
+                if sk.custom_emoji_id and base:
+                    cands.append((base, sk.custom_emoji_id, False))
+                    flags[sk.custom_emoji_id] = bool(getattr(sk, "is_animated", False) or getattr(sk, "is_video", False))
+        if not cands:
+            await message.answer("❌ Premium emoji topilmadi. Premium emoji bor matn yuboring yoki "
+                                 "<code>t.me/addemoji/...</code> havolasini kiriting. Bekor qilish: /bekor")
+            return
+        unknown = [i for _, i, _o in cands if i not in flags]
+        flags.update(await anim_fetch_flags(message.bot, unknown))
+        lib = info.setdefault("anim_emojis", {})
+        saved = skipped = 0
+        for base, eid, override in cands:
+            if flags.get(eid) is False:
+                skipped += 1
+                continue
+            if override:
+                lib[base] = eid
+            else:
+                lib.setdefault(base, eid)
+            saved += 1
+        if saved:
+            save_data()
+        await state.clear()
+        msg = f"✅ Saqlandi: <b>{saved}</b> ta emoji."
+        if skipped:
+            msg += f"\n⚠️ {skipped} tasi oddiy (harakatsiz) — saqlanmadi."
+        await message.answer(msg)
+        await message.answer(kanim_text(), reply_markup=kanim_kb())
+
+    @dp.callback_query(F.data == "kanim_list")
+    async def kanim_list_cb(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            return
+        lib = info.get("anim_emojis") or {}
+        if not lib:
+            await callback.answer("Hali emoji qo'shilmagan.", show_alert=True)
+            return
+        items = list(lib.items())
+        for i in range(0, len(items), 40):
+            part = items[i:i + 40]
+            rich = "\n".join(f'<tg-emoji emoji-id="{eid}">{b}</tg-emoji>  {b}' for b, eid in part)
+            try:
+                await callback.message.answer(rich)
+            except TelegramBadRequest:
+                await callback.message.answer("\n".join(b for b, _ in part))
+        await callback.answer()
+
+    @dp.callback_query(F.data == "kanim_toggle")
+    async def kanim_toggle_cb(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            return
+        if not info.get("anim_on") and not info.get("anim_emojis"):
+            await callback.answer("Avval emoji qo'shing.", show_alert=True)
+            return
+        info["anim_on"] = not info.get("anim_on")
+        _kino_anim_off.pop(getattr(callback.bot, "token", ""), None)
+        save_data()
+        try:
+            await callback.message.edit_text(kanim_text(), reply_markup=kanim_kb())
+        except TelegramBadRequest:
+            pass
+        await callback.answer("✅ Yoqildi" if info["anim_on"] else "❌ O'chirildi")
+
+    @dp.callback_query(F.data == "kanim_clear")
+    async def kanim_clear_cb(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            return
+        info["anim_emojis"] = {}
+        info["anim_on"] = False
+        save_data()
+        try:
+            await callback.message.edit_text(kanim_text(), reply_markup=kanim_kb())
+        except TelegramBadRequest:
+            pass
+        await callback.answer("🗑 Tozalandi")
+
 
     # ---------- Mijoz: kino so'rash ----------
     @dp.callback_query(F.data.startswith("kreq_"))
