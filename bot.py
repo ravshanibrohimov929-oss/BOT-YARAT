@@ -10635,6 +10635,9 @@ def setup_kino_bot(dp: Dispatcher, token: str):
 
     async def send_kino_home(message: Message, uid: int):
         customer_kb = customer_menu_kb()
+        if is_admin(info, uid):
+            # Admin mijoz ko'rinishida: menyu tagida «🛠 Boshqaruv» tugmasi — bir bosishda admin menyuga qaytadi
+            customer_kb = customer_kb.model_copy(update={"keyboard": list(customer_kb.keyboard) + [[KeyboardButton(text="🛠 Boshqaruv")]]})
         welcome = info.get("welcome_text", "🎬 Film kodini yuboring, men uni topib beraman.")
         await message.answer(welcome, reply_markup=customer_kb)
         info.setdefault("kb_lang", {})[str(uid)] = info.get("language", "uz")
@@ -11466,10 +11469,11 @@ def setup_kino_bot(dp: Dispatcher, token: str):
     async def kino_admin_back(message: Message):
         if not is_admin(info, message.from_user.id):
             return
-        await message.answer("👤 Mijoz ko'rinishi. Admin menyuga qaytish uchun /boshqaruv ni bosing.")
+        await message.answer("👤 Mijoz ko'rinishi. Admin menyuga qaytish uchun pastdagi «🛠 Boshqaruv» tugmasini (yoki /boshqaruv) bosing.")
         await send_kino_home(message, message.from_user.id)
 
     # ---------- /boshqaruv — admin menyuga bir bosishda qaytish ----------
+    @dp.message(F.text == "🛠 Boshqaruv")
     @dp.message(Command("boshqaruv"))
     async def kino_boshqaruv(message: Message, state: FSMContext):
         if not is_admin(info, message.from_user.id):
