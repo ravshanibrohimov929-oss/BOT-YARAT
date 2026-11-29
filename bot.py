@@ -729,6 +729,9 @@ else:
     logging.warning("⚠️ MONGO_URI o'rnatilmagan — ma'lumotlar vaqtinchalik faylda saqlanadi.")
 
 
+_LOAD_FAILED = False
+
+
 def load_data():
     if mongo_collection is not None:
         try:
@@ -739,6 +742,9 @@ def load_data():
             return {"bots": {}, "next_bot_id": 1}
         except Exception as e:
             logging.error(f"MongoDB'dan o'qishda xato: {e}")
+            # Bo'sh ma'lumot bazadagi haqiqiy nusxani bosib ketmasligi uchun saqlash bloklanadi
+            global _LOAD_FAILED
+            _LOAD_FAILED = True
             return {"bots": {}, "next_bot_id": 1}
     # Zaxira variant: MongoDB sozlanmagan bo'lsa, oddiy fayl orqali ishlaydi
     if os.path.exists(DATA_FILE):
@@ -752,16 +758,43 @@ import concurrent.futures
 _save_executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
 
 
+def _bson_keys_safe(o, path, bad):
+    """Lug'at kalitlarini rekursiv str'ga aylantiradi (None -> "None"); o'zgargan yo'llarni bad'ga yozadi."""
+    if isinstance(o, dict):
+        out = {}
+        for k, v in o.items():
+            if not isinstance(k, str):
+                if len(bad) < 50:
+                    bad.append(f"{path}/{k!r}")
+                k = str(k)
+            out[k] = _bson_keys_safe(v, f"{path}/{k}", bad)
+        return out
+    if isinstance(o, (list, tuple)):
+        return [_bson_keys_safe(x, path, bad) for x in o]
+    return o
+
+
 def save_data():
     if mongo_collection is not None:
         doc = dict(data)
         doc["_id"] = "main"
 
         def _write():
+            if _LOAD_FAILED:
+                logging.error("MongoDB'dan o'qish muvaffaqiyatsiz bo'lgan — bazani bo'sh ma'lumot bilan bosib ketmaslik uchun saqlash o'tkazilmadi.")
+                return
             try:
                 mongo_collection.replace_one({"_id": "main"}, doc, upsert=True)
             except Exception as e:
-                logging.error(f"MongoDB'ga yozishda xato: {e}")
+                # Odatda: "documents must have only string keys" — kalit str emas (masalan None yoki int).
+                # Kalitlarni str'ga aylantirib qayta yozamiz va muammoli joyni logga chiqaramiz.
+                bad = []
+                try:
+                    safe = _bson_keys_safe(doc, "", bad)
+                    mongo_collection.replace_one({"_id": "main"}, safe, upsert=True)
+                    logging.warning(f"MongoDB: str bo'lmagan kalitlar tuzatildi ({len(bad)} ta): {bad[:8]} | asl xato: {e}")
+                except Exception as e2:
+                    logging.error(f"MongoDB'ga yozishda xato: {e2} (avval: {e}) {bad[:8]}")
 
         # MongoDB yozuvi orqa fonda (alohida thread'da) bajariladi —
         # shu tufayli asyncio event loop (va Mini App veb-serveri) bloklanmaydi.
