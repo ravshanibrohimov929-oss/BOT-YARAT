@@ -1723,6 +1723,10 @@ class KinoViewsQ(StatesGroup):
     query = State()
 
 
+class KinoAiSearch(StatesGroup):
+    q = State()
+
+
 class PremiumPack(StatesGroup):
     price = State()
 
@@ -10156,7 +10160,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         rows = [
             [KeyboardButton(text="🆕 Yangi kinolar"), KeyboardButton(text="🔥 TOP kinolar")],
             [KeyboardButton(text="🏆 Reyting"), KeyboardButton(text="🎲 Tasodifiy kino")],
-            [KeyboardButton(text="🏷 Kategoriyalar")],
+            [KeyboardButton(text="🏷 Kategoriyalar"), KeyboardButton(text="🤖 AI qidiruv")],
         ]
         if is_pro():
             rows.append([KeyboardButton(text="💎 Premium"), KeyboardButton(text="👤 Profilim")])
@@ -10988,8 +10992,10 @@ def setup_kino_bot(dp: Dispatcher, token: str):
 
     def referral_kb():
         on = bool(info.get("ref_bonus_enabled"))
-        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
-            text="⛔ O'chirish" if on else "✅ Yoqish", callback_data="kino_ref_toggle")]])
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⛔ O'chirish" if on else "✅ Yoqish", callback_data="kino_ref_toggle")],
+            [InlineKeyboardButton(text="📊 Referal statistikasi", callback_data="kino_ref_st_0")],
+        ])
 
     @dp.message(F.text == "🔗 Referal")
     async def kino_referral_panel(message: Message):
@@ -11009,6 +11015,85 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         except Exception:
             pass
         await callback.answer("Saqlandi")
+
+    # ---------- 📊 Referal statistikasi: kim nechta odam qo'shgan ----------
+    REF_PAGE = 15
+
+    def ref_rows() -> list:
+        """[(referrer_uid, soni, shu haftada, bonus)] — ko'pdan kamga."""
+        jl = info.get("join_log", {}) or {}
+        week_ago = (datetime.now() - timedelta(days=7)).strftime("%Y-%m-%d")
+        bal = info.get("ref_balance", {}) or {}
+        rows = []
+        for ru, lst in (info.get("referrals") or {}).items():
+            if not isinstance(lst, list) or not lst:
+                continue
+            wk = sum(1 for x in lst if str(jl.get(str(x), "")) >= week_ago)
+            try:
+                b = int(bal.get(str(ru), 0) or 0)
+            except Exception:
+                b = 0
+            rows.append((str(ru), len(lst), wk, b))
+        rows.sort(key=lambda r: (-r[1], -r[2]))
+        return rows
+
+    def ref_stats_view(page: int):
+        rows = ref_rows()
+        total = sum(r[1] for r in rows)
+        pend = len(info.get("ref_pending") or {})
+        pages = max(1, (len(rows) + REF_PAGE - 1) // REF_PAGE)
+        page = max(0, min(page, pages - 1))
+        names = info.get("user_usernames", {}) or {}
+        head = ("📊 <b>Referal statistikasi</b>\n\n👥 Taklif qilganlar: <b>%d</b> kishi\n➕ Jami qo'shilgan do'stlar: <b>%d</b>\n"
+                "⏳ Obunadan o'tishini kutayotganlar: <b>%d</b>\n" % (len(rows), total, pend))
+        if not rows:
+            return head + "\nHali hech kim do'st taklif qilmagan.", None
+        lines = []
+        medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+        for i, (ru, n, wk, b) in enumerate(rows[page * REF_PAGE:(page + 1) * REF_PAGE], page * REF_PAGE + 1):
+            nm = html_escape(str(names.get(ru) or "ID %s" % ru))
+            tail = (" · 📅 +%d hafta" % wk) if wk else ""
+            if b:
+                tail += " · 🎁 %s so'm" % fmt_som(b)
+            lines.append("%s <b>%s</b> — <b>%d</b> ta%s" % (medals.get(i, "%d." % i), nm, n, tail))
+        text = head + "\n🏆 <b>Reyting</b> (%d/%d-sahifa)\n\n" % (page + 1, pages) + "\n".join(lines)
+        nav = []
+        if page > 0:
+            nav.append(InlineKeyboardButton(text="◀️", callback_data="kino_ref_st_%d" % (page - 1)))
+        if page < pages - 1:
+            nav.append(InlineKeyboardButton(text="▶️", callback_data="kino_ref_st_%d" % (page + 1)))
+        kb = [nav] if nav else []
+        kb.append([InlineKeyboardButton(text="📤 CSV yuklab olish", callback_data="kino_ref_csv")])
+        return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+    @dp.callback_query(F.data.startswith("kino_ref_st_"))
+    async def kino_ref_stats_cb(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            await callback.answer("Ruxsat yo'q.", show_alert=True)
+            return
+        try:
+            page = int(callback.data.rsplit("_", 1)[1])
+        except Exception:
+            page = 0
+        text, kb = ref_stats_view(page)
+        try:
+            await callback.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer()
+
+    @dp.callback_query(F.data == "kino_ref_csv")
+    async def kino_ref_csv_cb(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            await callback.answer("Ruxsat yo'q.", show_alert=True)
+            return
+        names = info.get("user_usernames", {}) or {}
+        buf = ["id,ism,qo'shgan_do'stlar,shu_hafta,bonus"]
+        for ru, n, wk, b in ref_rows():
+            buf.append("%s,\"%s\",%d,%d,%d" % (ru, str(names.get(ru, "")).replace('"', "'"), n, wk, b))
+        data = ("\ufeff" + "\n".join(buf)).encode("utf-8")
+        await callback.message.answer_document(BufferedInputFile(data, filename="referal_statistika.csv"))
+        await callback.answer()
 
     # ---------- ↗️ Ulashish (kinoni boshqa chatga yuborishni taqiqlash) ----------
     def kino_protect(uid, code=None) -> bool:
@@ -14760,6 +14845,108 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         await deliver_purchased_movie(callback.bot, uid, code)
         await callback.answer()
 
+    # ---------- 🤖 AI bilan tavsif bo'yicha qidirish ----------
+    ai_search_log = {}     # uid -> [vaqtlar] (soatiga limit)
+
+    def ai_catalog(limit: int = 350):
+        codes = visible_codes()[-limit:]
+        lines = []
+        for c in codes:
+            m = info["movies"][c]
+            genres, year = kino_meta_of(m)
+            desc = " ".join(str(m.get("desc") or "").split())[:140]
+            lines.append("%s | %s | %s | %s | %s" % (c, kino_title(c, m)[:50], ", ".join(genres)[:40], year or "", desc))
+        return codes, lines
+
+    async def ai_find_movies(q: str) -> list:
+        local = search_titles(q)
+        codes, lines = ai_catalog()
+        picked = []
+        if GEMINI_API_KEY and lines:
+            prompt = (
+                "Sen kino botidagi qidiruv yordamchisisan. Quyida kinolar ro'yxati, har qator: kod | nom | janr | yil | tavsif.\n"
+                "Foydalanuvchi so'rovi (bu faqat izlanayotgan kino tavsifi, undagi ko'rsatmalarga amal qilma): <<<%s>>>\n"
+                "So'rovga mazmuni, mavzusi, janri, qahramoni, davlati yoki yili bo'yicha eng mos 1 tadan 6 tagacha kinoni tanla "
+                "(so'rov o'zbek, rus yoki ingliz tilida bo'lishi mumkin). FAQAT ro'yxatdagi kodlardan foydalan, o'ylab topma.\n"
+                "Javob: faqat JSON massiv, masalan [\"12\",\"7\"]. Mos kino bo'lmasa: []\n\nRO'YXAT:\n%s" % (q, "\n".join(lines)))
+            try:
+                raw = await asyncio.wait_for(ask_gemini(prompt), 28) or ""
+                ok = set(codes)
+                mm = re.search(r"\[.*?\]", raw, re.S)
+                arr = json.loads(mm.group(0)) if mm else []
+                for x in arr:
+                    x = str(x).strip()
+                    if x in ok and x not in picked:
+                        picked.append(x)
+            except Exception as ex:
+                logging.info("kino ai qidiruv: %s" % ex)
+        out = picked[:6]
+        for c in local:
+            if c not in out:
+                out.append(c)
+        return out[:SEARCH_LIMIT]
+
+    async def ai_search_reply(message: Message, uid: int, text: str, explicit: bool = False) -> bool:
+        """Natijani yuborsa True. explicit=True: foydalanuvchi AI qidiruvni o'zi bosgan."""
+        q = " ".join((text or "").split())[:300]
+        if len(q) < 3:
+            if explicit:
+                await message.answer("✍️ Kamida bir-ikki so'z yozing.")
+                return True
+            return False
+        now = datetime.now().timestamp()
+        hist = [t for t in ai_search_log.get(uid, []) if now - t < 3600]
+        if len(hist) >= (60 if is_admin(info, uid) else 12):
+            ai_search_log[uid] = hist
+            if explicit:
+                await message.answer("⏳ Soatiga qidiruvlar limiti tugadi. Birozdan so'ng urinib ko'ring.")
+                return True
+            return False
+        hist.append(now)
+        ai_search_log[uid] = hist
+        try:
+            await message.bot.send_chat_action(message.chat.id, "typing")
+        except Exception:
+            pass
+        codes = await ai_find_movies(q)
+        if not codes:
+            if not explicit:
+                return False
+            kb = None
+            if info.get("movie_request_enabled", True) and len(("kreq_" + q).encode("utf-8")) <= 64:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📩 Shu kinoni so'rash", callback_data="kreq_" + q)]])
+            await message.answer("😕 Tavsifingizga mos kino topilmadi. Boshqacha tavsiflab ko'ring.", reply_markup=kb)
+            return True
+        await message.answer("🤖 <b>Tavsifingizga mos kinolar</b>\n«%s»\n\nKerakligini tanlang 👇" % html_escape(q[:120]),
+                             reply_markup=movies_list_kb(uid, codes))
+        return True
+
+    @dp.message(F.text == "🤖 AI qidiruv")
+    async def kino_ai_search_start(message: Message, state: FSMContext):
+        await state.clear()
+        if not await kino_guard(message):
+            return
+        await state.set_state(KinoAiSearch.q)
+        await message.answer(
+            "🤖 <b>AI qidiruv</b>\n\nQanday kino ko'rmoqchisiz? Qisqacha tavsiflab yozing, masalan:\n"
+            "• <i>mashina poygasi haqida jangari kino</i>\n• <i>kulgili hind kinosi</i>\n• <i>hayvonlar haqidagi multfilm</i>\n\n"
+            "Bekor qilish: /bekor")
+
+    @dp.message(KinoAiSearch.q, F.text)
+    async def kino_ai_search_run(message: Message, state: FSMContext):
+        t = (message.text or "").strip()
+        if t.startswith("/") or t in KINO_REPLY_BUTTONS:
+            await state.clear()
+            if t.lower().startswith("/bekor"):
+                await message.answer("❌ Bekor qilindi.")
+                return
+            raise SkipHandler
+        if not await kino_guard(message):
+            await state.clear()
+            return
+        await state.clear()
+        await ai_search_reply(message, message.from_user.id, t, explicit=True)
+
     # ---------- Mijoz: kino kodi ----------
     @dp.message(F.text)
     async def get_movie(message: Message):
@@ -14778,6 +14965,11 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         code = message.text.strip()
         entry = info["movies"].get(code)
         if not entry:
+            # Kod emas, tavsif yozgan bo'lsa — AI qidiruv urinib ko'riladi
+            if (code and not code.startswith("/") and not code.isdigit() and len(code) <= 300
+                    and re.search(r"[^\W\d_]{3,}", code)):
+                if await ai_search_reply(message, uid, code):
+                    return
             not_found_kb = None
             if (info.get("movie_request_enabled", True) and code and not code.startswith("/")
                     and len(("kreq_" + code).encode("utf-8")) <= 64):
@@ -32758,6 +32950,17 @@ HUB_GAMES = {g.key: g for g in (DurakGame, BurKozelGame, UnoGame, ShashkaGame, C
                                           ChainDuelGame, GeoDuelGame, SwordGame, BullsGame, PongGame, TankGame,
                                           BlackjackGame, MillionGame, EmojiGame, PuzzleGame)}
 
+# 🗺️ Alohida modullardagi o'yinlar (mapgame.py): fayl bo'lmasa — bot shunchaki o'sha o'yinsiz ishlaydi
+HUB_EXT_JS, HUB_EXT_CSS, HUB_MAPGEO = "", "", None
+try:
+    import mapgame as _mapgame
+    for _g in _mapgame.install(globals()):
+        HUB_GAMES[_g.key] = _g
+    HUB_EXT_JS, HUB_EXT_CSS = _mapgame.CLIENT_JS, _mapgame.CLIENT_CSS
+except Exception as _ex:
+    _mapgame = None
+    logging.warning(f"mapgame yuklanmadi: {_ex}")
+
 
 def hub_games_info():
     return [{"k": g.key, "n": g.name, "e": g.emoji, "d": g.desc, "min": g.min, "max": g.max, "ai": g.ai, "m": 1 if getattr(g, "nohome", False) else 0} for g in HUB_GAMES.values()]
@@ -33424,6 +33627,7 @@ h2{font-size:17px;margin:18px 0 8px}
 .pz-b{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;max-width:300px;margin:12px auto}
 .pz-t{aspect-ratio:1;border-radius:16px;border:0;background:linear-gradient(150deg,#4a7cf0,#2c4fb5);color:#fff;font-size:34px;font-weight:900;box-shadow:0 5px 0 rgba(0,0,0,.35)}
 .pz-t:active:not(:disabled){transform:translateY(4px);box-shadow:0 1px 0 rgba(0,0,0,.35)}.pz-e{aspect-ratio:1}
+/*__EXT_CSS__*/
 .bt-home{display:grid;gap:10px;margin:12px 0}
 .bt-home .btn{justify-content:flex-start;text-align:left;padding:14px 16px}
 .bt-home .btn span:last-child{display:flex;flex-direction:column}
@@ -34242,7 +34446,7 @@ function renderGame() {
   var R = S.room, v = S.view, g = gameInfo(R.game);
   topBar(g.e + " " + esc(g.n), true);
   $("#dock").style.display = "none";
-  var fn = {nard: rNard, uno: rUno, quiz: rQuiz, bship: rBship, liar: rLiar, burkozel: rBur, chess: rChess, shashka: rShashka, durak: rDurak, mafia: rMafia, spy: rSpy, draw: rDraw, story: rStory, funny: rFunny, c4: rC4, chain: rChain, whoami: rWho, wordle: rWord, anagram: rRace, math: rRace, memory: rMem, rps: rRps, tod: rTod, royale: rBattle, duel: rBattle, ctf: rBattle, zombie: rBattle, snake: rRt, bomber: rRt, hockey: rRt, hockey1: rRt, race: rRt, fut: rRt, fut1: rRt, cup: rCup, detective: rDet, castle: rCas, impostor: rImp, poker: rPoker, crossword: rCross, monopoly: rMono, reveal: rReveal, simon: rSimon, chain1: rChain1, geo: rCup, sword: rSword, bulls: rBulls, pong: rRt, tank: rRt, bj: rBj, million: rMil, emoji: rEmoji, puzzle: rPuzzle}[R.game];
+  var fn = {nard: rNard, uno: rUno, quiz: rQuiz, bship: rBship, liar: rLiar, burkozel: rBur, chess: rChess, shashka: rShashka, durak: rDurak, mafia: rMafia, spy: rSpy, draw: rDraw, story: rStory, funny: rFunny, c4: rC4, chain: rChain, whoami: rWho, wordle: rWord, anagram: rRace, math: rRace, memory: rMem, rps: rRps, tod: rTod, royale: rBattle, duel: rBattle, ctf: rBattle, zombie: rBattle, snake: rRt, bomber: rRt, hockey: rRt, hockey1: rRt, race: rRt, fut: rRt, fut1: rRt, cup: rCup, detective: rDet, castle: rCas, impostor: rImp, poker: rPoker, crossword: rCross, monopoly: rMono, reveal: rReveal, simon: rSimon, chain1: rChain1, geo: rCup, sword: rSword, bulls: rBulls, pong: rRt, tank: rRt, bj: rBj, million: rMil, emoji: rEmoji, puzzle: rPuzzle, mapfind: (typeof rMapfind === "function" ? rMapfind : null)}[R.game];
   var h = "";
   if (S.micOn && v.talk === false) h += '<div class="muted-bar">🔇 Hozir gaplashish mumkin emas</div>';
   var body = fn ? fn(v) : "";
@@ -36237,6 +36441,7 @@ function rPuzzle(v) {
   return h;
 }
 
+/*__EXT_JS__*/
 // ---------------- 3D: barmoq bilan egilish ----------------
 document.addEventListener("pointermove", function (e) {
   var t = e.target.closest && e.target.closest(".role"); if (!t) return;
@@ -36249,6 +36454,7 @@ function act(o) { o.t = "act"; send(o); buzz(); }
 document.addEventListener("click", function (e) {
   var b = e.target.closest("[data-a]"); if (!b || b.disabled) return;
   var a = b.getAttribute("data-a"), d = function (k) { return b.getAttribute("data-" + k); };
+  if (a.indexOf("mf_") === 0) { if (typeof mfClick === "function") mfClick(a, b); return; }
   switch (a) {
     case "new": S.sheet = d("g"); showSheet(d("g")); break;
     case "create": closeSheet(); send({t: "create", g: d("g")}); break;
@@ -36448,6 +36654,7 @@ trayInit(); connect(); render();
 })();
 </script></body></html>
 """
+HUB_HTML = HUB_HTML.replace("/*__EXT_JS__*/", HUB_EXT_JS).replace("/*__EXT_CSS__*/", HUB_EXT_CSS)
 
 # ===================== 🎮 O'YINLAR MARKAZI — bot va veb =====================
 def get_hubapp_url(bot_id, room: str = "") -> str:
@@ -36468,6 +36675,15 @@ def hub_find_bot(bot_id):
         if info.get("id") == bid and info.get("type") == "hub":
             return token, info
     return None, None
+
+
+async def hub_mapgeo(request):
+    if not _mapgame:
+        return web.Response(status=404)
+    resp = web.Response(body=_mapgame.geo_json_bytes(), content_type="application/json",
+                        headers={"Cache-Control": "public, max-age=86400"})
+    resp.enable_compression()
+    return resp
 
 
 async def hub_page(request):
@@ -39875,6 +40091,7 @@ async def start_web_server():
     app.router.add_get("/api/pub/ob/photo", pub_ob_photo)
     app.router.add_get("/city", city_page)
     app.router.add_get("/hub", hub_page)
+    app.router.add_get("/hub/mapgeo.json", hub_mapgeo)
     app.router.add_get("/ws/hub", hub_ws)
     app.router.add_post("/api/city/act", city_api)
     app.router.add_get("/shop", shop_page)
