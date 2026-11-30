@@ -10609,10 +10609,8 @@ def setup_kino_bot(dp: Dispatcher, token: str):
             return
         if is_admin(info, uid):
             asyncio.create_task(kino_setup_commands(message.bot, info, only_uid=uid))   # yangi admin ham /boshqaruv ni ko'radi
-            await message.answer(
-                "🎬 <b>Kino bot — boshqaruv</b>\n\nPastdagi menyudan foydalaning 👇",
-                reply_markup=ultra_admin_kb(),
-            )
+            # Admin ham /start bosganda xalqnikidek menyuni ko'radi; admin menyu — «🛠 Boshqaruv» (yoki /boshqaruv) dan keyin
+            await send_kino_home(message, uid)
             if deep_code:
                 await open_movie(message, uid, deep_code)
             return
