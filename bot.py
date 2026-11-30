@@ -16,7 +16,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command
 from io import BytesIO
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, MenuButtonWebApp, MenuButtonCommands, BotCommand, WebAppInfo, LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, MenuButtonWebApp, MenuButtonCommands, BotCommand, BotCommandScopeChat, WebAppInfo, LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -579,6 +579,26 @@ async def anim_request_middleware(make_request, bot, method):
 
 
 main_bot.session.middleware(anim_request_middleware)
+
+
+async def kino_setup_commands(bot, info: dict, only_uid=None):
+    """Kino bot: chatdagi «Menu» tugmasi buyruqlar ro'yxatini ochadi.
+    Hamma uchun faqat /start; adminlar uchun qo'shimcha /boshqaruv (admin menyuga to'g'ridan-to'g'ri)."""
+    pub = [BotCommand(command="start", description="🎬 Botni ishga tushirish")]
+    adm = pub + [BotCommand(command="boshqaruv", description="🛠 Boshqaruv paneli")]
+    if only_uid is None:
+        try:
+            await bot.set_my_commands(pub)
+            await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        except Exception as e:
+            logging.info(f"Kino buyruqlar (umumiy): {e}")
+    uids = [only_uid] if only_uid is not None else [a for a in (info.get("admin_ids") or [info.get("admin_id")]) if a]
+    for aid in uids:
+        try:
+            await bot.set_my_commands(adm, scope=BotCommandScopeChat(chat_id=aid))
+            await bot.set_chat_menu_button(chat_id=aid, menu_button=MenuButtonCommands())
+        except Exception as e:
+            logging.info(f"Kino buyruqlar (admin {aid}): {e}")
 
 
 _kino_anim_off = {}   # bot tokeni -> shu vaqtgacha (timestamp) animatsiyasiz yuboriladi (egasida Premium yo'q bo'lsa)
@@ -10588,10 +10608,9 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         if not await check_active(message, info, admin_id):
             return
         if is_admin(info, uid):
-            await message.answer(
-                "🎬 <b>Kino bot — boshqaruv</b>\n\nPastdagi menyudan foydalaning 👇",
-                reply_markup=ultra_admin_kb(),
-            )
+            asyncio.create_task(kino_setup_commands(message.bot, info, only_uid=uid))   # yangi admin ham /boshqaruv ni ko'radi
+            # Admin ham /start bosganda xalqnikidek menyuni ko'radi; admin menyu — «🛠 Boshqaruv» (yoki /boshqaruv) dan keyin
+            await send_kino_home(message, uid)
             if deep_code:
                 await open_movie(message, uid, deep_code)
             return
@@ -10614,6 +10633,9 @@ def setup_kino_bot(dp: Dispatcher, token: str):
 
     async def send_kino_home(message: Message, uid: int):
         customer_kb = customer_menu_kb()
+        if is_admin(info, uid):
+            # Admin mijoz ko'rinishida: menyu tagida «🛠 Boshqaruv» tugmasi — bir bosishda admin menyuga qaytadi
+            customer_kb = customer_kb.model_copy(update={"keyboard": list(customer_kb.keyboard) + [[KeyboardButton(text="🛠 Boshqaruv")]]})
         welcome = info.get("welcome_text", "🎬 Film kodini yuboring, men uni topib beraman.")
         await message.answer(welcome, reply_markup=customer_kb)
         info.setdefault("kb_lang", {})[str(uid)] = info.get("language", "uz")
@@ -11445,8 +11467,17 @@ def setup_kino_bot(dp: Dispatcher, token: str):
     async def kino_admin_back(message: Message):
         if not is_admin(info, message.from_user.id):
             return
-        await message.answer("👤 Mijoz ko'rinishi. Admin menyuga qaytish uchun /start bosing.")
+        await message.answer("👤 Mijoz ko'rinishi. Admin menyuga qaytish uchun pastdagi «🛠 Boshqaruv» tugmasini (yoki /boshqaruv) bosing.")
         await send_kino_home(message, message.from_user.id)
+
+    # ---------- /boshqaruv — admin menyuga bir bosishda qaytish ----------
+    @dp.message(F.text == "🛠 Boshqaruv")
+    @dp.message(Command("boshqaruv"))
+    async def kino_boshqaruv(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await state.clear()
+        await message.answer("🎬 <b>Kino bot — boshqaruv</b>\n\nPastdagi menyudan foydalaning 👇", reply_markup=ultra_admin_kb())
 
     # ---------- Statistika ----------
     def kino_stats_text() -> str:
@@ -13971,7 +14002,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         await callback.message.answer(
             "✨ Animatsiyali (Premium) emojilar bor istalgan matnni yuboring.\n\n"
             "Yoki emoji to'plami havolasini yuboring: <code>t.me/addemoji/...</code>\n\n"
-            "ℹ️ Oddiy (harakatsiz) emojilar saqlanmaydi. Bekor qilish: /bekor"
+            "ℹ️ Harakatli ham, harakatsiz (statik) Premium emojilar ham saqlanadi. Bekor qilish: /bekor"
         )
         await callback.answer()
 
@@ -14006,14 +14037,10 @@ def setup_kino_bot(dp: Dispatcher, token: str):
             await message.answer("❌ Premium emoji topilmadi. Premium emoji bor matn yuboring yoki "
                                  "<code>t.me/addemoji/...</code> havolasini kiriting. Bekor qilish: /bekor")
             return
-        unknown = [i for _, i, _o in cands if i not in flags]
-        flags.update(await anim_fetch_flags(message.bot, unknown))
+        # Premium emoji bo'lsa bo'ldi: harakatli ham, harakatsiz (statik) ham saqlanadi
         lib = info.setdefault("anim_emojis", {})
         saved = skipped = 0
         for base, eid, override in cands:
-            if flags.get(eid) is False:
-                skipped += 1
-                continue
             if override:
                 lib[base] = eid
             else:
@@ -14024,7 +14051,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         await state.clear()
         msg = f"✅ Saqlandi: <b>{saved}</b> ta emoji."
         if skipped:
-            msg += f"\n⚠️ {skipped} tasi oddiy (harakatsiz) — saqlanmadi."
+            msg += f"\n⚠️ {skipped} tasi o`tkazib yuborildi.".replace("`", "'")
         await message.answer(msg)
         await message.answer(kanim_text(), reply_markup=kanim_kb())
 
@@ -23918,16 +23945,8 @@ async def start_child_bot(token: str, bot_type: str):
     SETUP_FUNCTIONS[bot_type](child_dp, token)
     if bot_type in ("kino_pro",):
         _kinfo = data["bots"].get(token, {})
-        _kurl = get_kinopanel_url(_kinfo.get("id"))
-        if _kurl:
-            for _aid in _kinfo.get("admin_ids", [_kinfo.get("admin_id")]):
-                try:
-                    await child_bot.set_chat_menu_button(
-                        chat_id=_aid,
-                        menu_button=MenuButtonWebApp(text="Panel", web_app=WebAppInfo(url=_kurl)),
-                    )
-                except Exception as e:
-                    logging.info(f"Kino panel menyu tugmasi ({token[-6:]}, admin {_aid}): {e}")
+        # Menu tugmasi — buyruqlar (adminlarga /boshqaruv); veb panel admin menyusidagi «🌐 Web Panel» tugmasida
+        await kino_setup_commands(child_bot, _kinfo)
     if bot_type == "city":
         # Shahar o'yini: klaviatura yonidagi Menu tugmasi hamma uchun — «O'ynash» mini app
         _cinfo = data["bots"].get(token, {})
