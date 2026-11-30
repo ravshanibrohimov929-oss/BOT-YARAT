@@ -14004,7 +14004,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         await callback.message.answer(
             "✨ Animatsiyali (Premium) emojilar bor istalgan matnni yuboring.\n\n"
             "Yoki emoji to'plami havolasini yuboring: <code>t.me/addemoji/...</code>\n\n"
-            "ℹ️ Oddiy (harakatsiz) emojilar saqlanmaydi. Bekor qilish: /bekor"
+            "ℹ️ Harakatli ham, harakatsiz (statik) Premium emojilar ham saqlanadi. Bekor qilish: /bekor"
         )
         await callback.answer()
 
@@ -14039,14 +14039,10 @@ def setup_kino_bot(dp: Dispatcher, token: str):
             await message.answer("❌ Premium emoji topilmadi. Premium emoji bor matn yuboring yoki "
                                  "<code>t.me/addemoji/...</code> havolasini kiriting. Bekor qilish: /bekor")
             return
-        unknown = [i for _, i, _o in cands if i not in flags]
-        flags.update(await anim_fetch_flags(message.bot, unknown))
+        # Premium emoji bo'lsa bo'ldi: harakatli ham, harakatsiz (statik) ham saqlanadi
         lib = info.setdefault("anim_emojis", {})
         saved = skipped = 0
         for base, eid, override in cands:
-            if flags.get(eid) is False:
-                skipped += 1
-                continue
             if override:
                 lib[base] = eid
             else:
@@ -14057,7 +14053,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         await state.clear()
         msg = f"✅ Saqlandi: <b>{saved}</b> ta emoji."
         if skipped:
-            msg += f"\n⚠️ {skipped} tasi oddiy (harakatsiz) — saqlanmadi."
+            msg += f"\n⚠️ {skipped} tasi o`tkazib yuborildi.".replace("`", "'")
         await message.answer(msg)
         await message.answer(kanim_text(), reply_markup=kanim_kb())
 
