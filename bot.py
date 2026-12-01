@@ -28014,6 +28014,116 @@ async def kw_tg_path(token: str, file_id: str):
     return None
 
 
+# ---- 20 MB dan katta filmlarni veb sahifada oqim qilish (MTProto, Telethon) ----
+# Telegram Bot API getFile 20 MB dan kattasini bermaydi. TG_API_ID va TG_API_HASH (my.telegram.org) berilsa,
+# bot tokeni bilan MTProto orqali 2 GB gacha fayl Range bilan brauzerga uzatiladi. Berilmasa — eski xatti-harakat (botga yo'naltirish).
+TG_API_ID = os.getenv("TG_API_ID", "").strip()
+TG_API_HASH = os.getenv("TG_API_HASH", "").strip()
+_KW_MT = {}
+_KW_MT_LOCK = None
+
+
+async def kw_mt_client(token: str):
+    global _KW_MT_LOCK
+    if not (TG_API_ID.isdigit() and TG_API_HASH):
+        return None
+    c = _KW_MT.get(token)
+    if c is not None and c.is_connected():
+        return c
+    if _KW_MT_LOCK is None:
+        _KW_MT_LOCK = asyncio.Lock()
+    async with _KW_MT_LOCK:
+        c = _KW_MT.get(token)
+        if c is not None and c.is_connected():
+            return c
+        try:
+            from telethon import TelegramClient
+            from telethon.sessions import StringSession
+            c = TelegramClient(StringSession(), int(TG_API_ID), TG_API_HASH)
+            await c.start(bot_token=token)
+            _KW_MT[token] = c
+            return c
+        except Exception as e:
+            logging.warning(f"Veb kino: MTProto ulanishi muvaffaqiyatsiz ({token[-6:]}): {e}")
+            return None
+
+
+def kw_parse_range(rng: str, size: int):
+    """'bytes=a-b' -> (start, end) yoki None (butun fayl); noto'g'ri diapazon uchun 'bad'."""
+    m = re.match(r"^bytes=(\d*)-(\d*)$", rng or "")
+    if not m or (m.group(1) == "" and m.group(2) == ""):
+        return None
+    a, b = m.groups()
+    if a == "":
+        n = int(b)
+        if n <= 0:
+            return "bad"
+        return (max(0, size - n), size - 1)
+    start = int(a)
+    end = int(b) if b else size - 1
+    if start >= size or start > end:
+        return "bad"
+    return (start, min(end, size - 1))
+
+
+async def kw_mt_stream(request, token: str, fid: str, info: dict, code: str):
+    """Katta faylni MTProto orqali Range bilan uzatadi. Imkonsiz bo'lsa None (chaqiruvchi 413 qaytaradi)."""
+    cl = await kw_mt_client(token)
+    if cl is None:
+        return None
+    try:
+        from telethon import utils as _tu
+        media = _tu.resolve_bot_file_id(fid)
+    except Exception as e:
+        logging.info(f"Veb kino: file_id ochilmadi: {e}")
+        return None
+    size = int(getattr(media, "size", 0) or 0)
+    if size <= 0:
+        return None
+    mime = getattr(media, "mime_type", None) or "video/mp4"
+    rng = (request.headers.get("Range") or "").replace(" ", "")
+    pr = kw_parse_range(rng, size)
+    if pr == "bad":
+        return web.Response(status=416, headers={"Content-Range": f"bytes */{size}"})
+    if pr is None:
+        start, end, status = 0, size - 1, 200
+    else:
+        (start, end), status = pr, 206
+    if not rng or rng == "bytes=0-":
+        try:
+            info.setdefault("request_counts", {})[code] = info.get("request_counts", {}).get(code, 0) + 1
+            _kino_count_view(info)
+            save_data()
+        except Exception:
+            pass
+    out = {"Content-Type": mime, "Cache-Control": "private, max-age=3600", "Accept-Ranges": "bytes",
+           "Content-Length": str(end - start + 1)}
+    if status == 206:
+        out["Content-Range"] = f"bytes {start}-{end}/{size}"
+    resp = web.StreamResponse(status=status, headers=out)
+    chunk = 1024 * 1024
+    aligned = start - (start % chunk)
+    skip = start - aligned
+    remaining = end - start + 1
+    try:
+        await resp.prepare(request)
+        async for part in cl.iter_download(media, offset=aligned, request_size=chunk, file_size=size):
+            if skip:
+                part = part[skip:]
+                skip = 0
+            if len(part) > remaining:
+                part = part[:remaining]
+            await resp.write(part)
+            remaining -= len(part)
+            if remaining <= 0:
+                break
+    except (ConnectionResetError, ConnectionError, asyncio.CancelledError):
+        pass
+    except Exception as e:
+        logging.warning(f"Veb kino: MTProto oqimida xato: {e}")
+    return resp
+
+
 async def kw_api_list(request):
     token, info, err = kw_find(request)
     if err:
@@ -28113,7 +28223,10 @@ async def kw_api_video(request):
         return web.json_response({"error": "not_found"}, status=404, headers=_NO_STORE)
     path = await kw_tg_path(token, fid)
     if not path:
-        # Telegram Bot API 20 MB dan katta faylni bermaydi — sahifa foydalanuvchini botga yo'naltiradi
+        # Bot API 20 MB dan katta faylni bermaydi — MTProto (TG_API_ID/TG_API_HASH) bo'lsa shu orqali oqim qilinadi
+        big = await kw_mt_stream(request, token, fid, info, code)
+        if big is not None:
+            return big
         return web.json_response({"error": "too_big"}, status=413, headers=_NO_STORE)
     rng = (request.headers.get("Range") or "").replace(" ", "")
     up_headers = {"Range": rng} if rng else {}

@@ -7,3 +7,4 @@ dnspython==2.6.1
 aiohttp==3.10.10
 yt-dlp
 imageio-ffmpeg
+telethon==1.46.0
