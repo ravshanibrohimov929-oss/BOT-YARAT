@@ -994,7 +994,9 @@ except Exception:
 try:
     for _t in [t for t, i in data.get("bots", {}).items() if i.get("type") == "hub"]:
         data["bots"].pop(_t, None)
-    data.get("bot_menu", {}).pop("hub", None)
+    for _k in ("bot_menu", "type_prices", "prices", "bot_type_trial"):
+        if isinstance(data.get(_k), dict):
+            data[_k].pop("hub", None)
     data.pop("_hub_menu_added", None)
     save_data()
 except Exception:
@@ -1017,7 +1019,7 @@ def available_bot_types() -> dict:
     for bt in BOT_TYPES:
         entry = data["bot_menu"].get(bt)
         if entry and entry.get("enabled", True) and bt not in MENU_HIDDEN_TYPES:
-            result[bt] = entry.get("name") or BOT_TYPES[bt]
+            result[bt] = entry.get("name") or BOT_TYPES.get(bt, bt)
     return result
 
 
@@ -3059,7 +3061,7 @@ def setup_platform_bot(dp: Dispatcher):
         )
         other_lines = "\n".join(
             f"💠 {BOT_TYPES[bt]} — {price:,} so'm/oy"
-            for bt, price in data["type_prices"].items()
+            for bt, price in data["type_prices"].items() if bt in BOT_TYPES
         )
         return T("start_welcome", tariff_lines=pro_tariff_lines, other_lines=other_lines, trial_days=TRIAL_DAYS)
 
@@ -3229,7 +3231,7 @@ def setup_platform_bot(dp: Dispatcher):
         )
         other_lines = "\n".join(
             f"💠 {BOT_TYPES[bt]} — {price:,} so'm/oy"
-            for bt, price in data["type_prices"].items()
+            for bt, price in data["type_prices"].items() if bt in BOT_TYPES
         )
         text = (
             "💎 <b>Tariflar</b>\n\n"
