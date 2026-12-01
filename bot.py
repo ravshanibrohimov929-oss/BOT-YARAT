@@ -28018,6 +28018,16 @@ async def kw_api_list(request):
     token, info, err = kw_find(request)
     if err:
         return err
+    if not info.get("username"):
+        # «Telegramda ko'rish» havolasi uchun bot username kerak — yo'q bo'lsa getMe bilan topib saqlaymiz
+        try:
+            async with httpx.AsyncClient(timeout=10) as _c:
+                _me = (await _c.get(f"https://api.telegram.org/bot{token}/getMe")).json()
+            if _me.get("ok"):
+                info["username"] = _me["result"].get("username") or ""
+                save_data()
+        except Exception:
+            pass
     counts = info.get("request_counts", {})
     films = []
     for code, m in reversed(list(info.get("movies", {}).items())):
@@ -30107,7 +30117,7 @@ async function openFilm(code) {
     var r = await fetch(q2("/api/kw/film", "&code=" + encodeURIComponent(code))); if (!r.ok) throw 0;
     CUR = await r.json();
   } catch (e) { det.innerHTML = '<div class="dtop"><button class="ib" id="bk">' + ico("back") + '</button></div><div class="emp"><b>😕</b>Film topilmadi</div>'; document.getElementById("bk").onclick = closeFilm; return; }
-  var f = CUR, fav = isFav(f.code);
+  var f = CUR, fav = isFav(f.code), inTg = !!(tg && tg.initData);
   var NOUN = (BOT.root && BOT.root !== "kino") ? (BOT.root.charAt(0).toUpperCase() + BOT.root.slice(1)) : "Film";
   var meta = '';
   if (f.year) meta += '<span class="a">' + f.year + "</span>";
@@ -30116,8 +30126,11 @@ async function openFilm(code) {
   if (f.access === "vip") meta += '<span class="a">💎 VIP</span>'; else if (f.access === "paid") meta += '<span class="a">💰 Pullik</span>';
   var h = '<div class="dh" style="' + hv(f.code) + '">' + imgTag(f.code) + '<div class="dtop"><button class="ib" id="bk">' + ico("back") + '</button><button class="ib" id="hf">' + (fav ? '<svg class="i" viewBox="0 0 24 24" style="fill:var(--ac);stroke:var(--ac)">' : '<svg class="i" viewBox="0 0 24 24">') + '<path d="M12 20.500s-7.500-4.600-9.200-9.400C1.700 7.700 4 4.500 7.300 4.500c2 0 3.700 1.100 4.700 2.800 1-1.700 2.700-2.800 4.700-2.800 3.300 0 5.600 3.200 4.500 6.600-1.700 4.800-9.200 9.400-9.200 9.400z"/></svg></button></div></div>' +
     '<div class="dc"><h1>' + esc(f.title) + '</h1><div class="mt">' + meta + '</div><div class="ds">' + esc(f.desc) + '</div><div id="pl"></div>' +
-    '<button class="pb" id="watch">' + ico("bot") + " " + esc(NOUN) + 'ni botda ko\'rish</button><div class="nt" id="wmsg"></div>';
-  if (f.access !== "free") {
+    '<button class="pb" id="watch">' + ico("bot") + " " + (inTg ? esc(NOUN) + "ni botda ko'rish" : "Telegramda ko'rish") + '</button><div class="nt" id="wmsg"></div>';
+  if (!inTg) {
+    // Oddiy brauzer (Google va h.k.): film Telegram orqali ko'riladi — katta fayl brauzerga oqim qilinmaydi
+    h += '<div class="nt">📲 Tugmani bosing — Telegram ochilib, ' + esc(NOUN.toLowerCase()) + ' bot ichida yuboriladi.</div>';
+  } else if (f.access !== "free") {
     h += '<div class="nt">' + (f.access === "vip" ? "🔒 Bu film faqat Premium foydalanuvchilar uchun." : "💰 Bu film pullik" + (f.price ? " (" + f.price + " so'm)" : "") + ".") + "</div>";
   } else {
     if (f.series && f.episodes.length) h += '<div class="eps" id="eps">' + f.episodes.map(function (e, i) { return '<i data-e="' + esc(e) + '"' + (i ? "" : ' class="on"') + ">" + esc(e) + "-qism</i>"; }).join("") + "</div>";
