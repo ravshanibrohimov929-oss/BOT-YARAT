@@ -1504,6 +1504,67 @@ def autotext_apply(method):
 
 # Bot Creator platformasining o'ziga /start bosgan barcha foydalanuvchilar
 data.setdefault("platform_users", [])
+data.setdefault("platform_joined", {})       # {str(uid): ISO vaqt} — /start bosgan vaqt
+data.setdefault("platform_last_seen", {})    # {str(uid): ISO vaqt} — oxirgi faollik
+data.setdefault("platform_bot_blocked", [])  # botni o'zi bloklagan (yoki chiqib ketgan) foydalanuvchilar
+
+_last_seen_saved = [0.0]
+
+
+def platform_touch(uid: int):
+    """Foydalanuvchining oxirgi faolligini yozadi (diskka tez-tez yozmaslik uchun 60 soniyada bir saqlanadi)."""
+    try:
+        now = datetime.now()
+        data["platform_last_seen"][str(uid)] = now.isoformat(timespec="seconds")
+        if uid in data["platform_bot_blocked"]:
+            data["platform_bot_blocked"].remove(uid)
+        if now.timestamp() - _last_seen_saved[0] > 60:
+            _last_seen_saved[0] = now.timestamp()
+            save_data()
+    except Exception as e:
+        logging.info(f"platform_touch xatosi (e'tiborsiz): {e}")
+
+
+def platform_mark_blocked(uid: int, blocked: bool = True):
+    try:
+        lst = data["platform_bot_blocked"]
+        if blocked and uid not in lst:
+            lst.append(uid)
+            save_data()
+        elif not blocked and uid in lst:
+            lst.remove(uid)
+            save_data()
+    except Exception as e:
+        logging.info(f"platform_mark_blocked xatosi (e'tiborsiz): {e}")
+
+
+def _dt_or_none(v):
+    try:
+        return datetime.fromisoformat(v) if v else None
+    except Exception:
+        return None
+
+
+def platform_stats_numbers() -> dict:
+    now = datetime.now()
+    today0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    joined = [_dt_or_none(v) for v in data["platform_joined"].values()]
+    seen = [_dt_or_none(v) for v in data["platform_last_seen"].values()]
+    users = set(data["platform_users"])
+    blocked_bot = [u for u in data["platform_bot_blocked"] if u in users]
+    return {
+        "total": len(users),
+        "new_today": sum(1 for d in joined if d and d >= today0),
+        "new_yesterday": sum(1 for d in joined if d and today0 - timedelta(days=1) <= d < today0),
+        "new_7d": sum(1 for d in joined if d and d >= now - timedelta(days=7)),
+        "new_30d": sum(1 for d in joined if d and d >= now - timedelta(days=30)),
+        "online_5m": sum(1 for d in seen if d and d >= now - timedelta(minutes=5)),
+        "active_24h": sum(1 for d in seen if d and d >= now - timedelta(hours=24)),
+        "active_7d": sum(1 for d in seen if d and d >= now - timedelta(days=7)),
+        "bot_blocked": len(blocked_bot),
+        "admin_blocked": len([u for u in data["blocked_users"] if u in users]),
+        "untracked": sum(1 for u in users if str(u) not in data["platform_joined"]),
+    }
 
 # Bot Creator platformasining referal tizimi
 data.setdefault("platform_referrals", {})    # {str(referrer_uid): [referred_uid, ...]}
@@ -2997,6 +3058,34 @@ def setup_platform_bot(dp: Dispatcher):
     except Exception as _e:
         logging.info(f"Tugmalar katalogini to'ldirishda xato (e'tiborsiz): {_e}")
 
+    class _PlatformSeenMW(BaseMiddleware):
+        async def __call__(self, handler, event, mw_data):
+            try:
+                u = getattr(event, "from_user", None)
+                if u and not u.is_bot and uid_known(u.id):
+                    platform_touch(u.id)
+            except Exception:
+                pass
+            return await handler(event, mw_data)
+
+    def uid_known(uid):
+        return uid in data["platform_users"]
+
+    dp.message.outer_middleware(_PlatformSeenMW())
+    dp.callback_query.outer_middleware(_PlatformSeenMW())
+
+    @dp.my_chat_member(F.chat.type == "private")
+    async def platform_my_chat_member(event: ChatMemberUpdated):
+        try:
+            uid = event.from_user.id
+            st = event.new_chat_member.status
+            if st in (ChatMemberStatus.KICKED, ChatMemberStatus.LEFT):
+                platform_mark_blocked(uid, True)
+            elif st in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                platform_mark_blocked(uid, False)
+        except Exception as e:
+            logging.warning(f"platform my_chat_member xatosi: {e}")
+
     @dp.message(Command("start"))
     async def main_start(message: Message):
         uid = message.from_user.id
@@ -3012,6 +3101,7 @@ def setup_platform_bot(dp: Dispatcher):
         is_new = uid not in data["platform_users"]
         if is_new:
             data["platform_users"].append(uid)
+            data["platform_joined"][str(uid)] = datetime.now().isoformat(timespec="seconds")
             if len(args) > 1 and args[1].startswith("ref_"):
                 try:
                     ref_uid = int(args[1].split("_", 1)[1])
@@ -3941,6 +4031,9 @@ def setup_platform_bot(dp: Dispatcher):
             try:
                 await callback.bot.send_message(uid, text)
                 sent += 1
+            except TelegramForbiddenError:
+                platform_mark_blocked(uid, True)
+                failed += 1
             except Exception:
                 failed += 1
             await asyncio.sleep(0.05)
@@ -4369,6 +4462,7 @@ def setup_platform_bot(dp: Dispatcher):
     async def platform_stats(message: Message):
         if not is_full_admin(message.from_user.id):
             return
+        st = platform_stats_numbers()
         total_bots = len(data["bots"])
         active_bots = sum(1 for i in data["bots"].values() if is_active(i))
         total_balance = sum(data["user_balances"].values())
@@ -4381,7 +4475,20 @@ def setup_platform_bot(dp: Dispatcher):
         ) or "   • hali botlar yo'q"
         await message.answer(
             "📊 <b>Platforma statistikasi</b>\n\n"
-            f"👤 Bot Creator'ga kirgan odamlar: {len(data['platform_users']):,}\n\n"
+            f"👤 Jami obunachilar: {st['total']:,}\n\n"
+            "🆕 <b>Yangi obunachilar</b>\n"
+            f"   • Bugun: {st['new_today']:,}\n"
+            f"   • Kecha: {st['new_yesterday']:,}\n"
+            f"   • Oxirgi 7 kun: {st['new_7d']:,}\n"
+            f"   • Oxirgi 30 kun: {st['new_30d']:,}\n\n"
+            "🟢 <b>Faollik</b>\n"
+            f"   • Hozir onlayn (5 daqiqa): {st['online_5m']:,}\n"
+            f"   • So'nggi 24 soatda: {st['active_24h']:,}\n"
+            f"   • So'nggi 7 kunda: {st['active_7d']:,}\n\n"
+            "🚫 <b>Bloklaganlar</b>\n"
+            f"   • Botni bloklaganlar: {st['bot_blocked']:,}\n"
+            f"   • Admin bloklaganlar: {st['admin_blocked']:,}\n\n"
+            f"<i>ℹ️ Kuzatuv yoqilgunga qadar kirganlar ({st['untracked']:,} ta) uchun qo'shilgan sana noma'lum — ular yangi hisobiga kirmaydi.</i>\n\n"
             f"🤖 Jami botlar: {total_bots}\n"
             f"🟢 Faol botlar: {active_bots}\n\n"
             f"📁 <b>Turlari bo'yicha:</b>\n{type_lines}\n\n"
@@ -26410,6 +26517,7 @@ async def api_admin_stats(request):
         type_counts[b["type"]] = type_counts.get(b["type"], 0) + 1
     return web.json_response({
         "platform_users": len(data["platform_users"]),
+        "user_stats": platform_stats_numbers(),
         "total_bots": len(data["bots"]),
         "active_bots": sum(1 for i in data["bots"].values() if is_active(i)),
         "type_counts": [{"type": BOT_TYPES.get(bt, bt), "count": c} for bt, c in sorted(type_counts.items(), key=lambda x: x[1], reverse=True)],
