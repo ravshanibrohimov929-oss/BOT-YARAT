@@ -777,6 +777,46 @@ DEFAULT_TARIFFS = {
 
 DEFAULT_OTHER_BOT_PRICE = 35_000  # kino'dan boshqa barcha bot turlari uchun yagona oylik narx
 
+# 🎬 KINO BOT DARAJALARI (1..5). Daraja tarif bilan birga tanlanadi (tarif raqami = daraja).
+# 5-daraja — hozirgi to'liq bot. info["kino_level"] yo'q (eski) botlar 5-daraja hisoblanadi — hech narsa yo'qolmaydi.
+KINO_LEVEL_DESC = {
+    1: "🎬 Kino kodi orqali yuborish • 🔐 majburiy obuna • 🎞 kino qo'shish/o'chirish",
+    2: "➕ 1-daraja + 📊 statistika • 📩 ommaviy xabar • 👥 foydalanuvchilar • 📣 reklama • 🔗 referal",
+    3: "➕ 2-daraja + 📺 serial • 🏷 janr/kategoriya • ⭐ tavsiya • 🤖 AI qidiruv • 📮 postlar",
+    4: "➕ 3-daraja + 💎 VIP • 💳 to'lov/Premium • 🏷 promokod • 💰 pullik kino • ✨ animatsiya",
+    5: "➕ 4-daraja + 🌐 veb admin panel va xalq uchun veb sahifa — to'liq bot",
+}
+# tugma matni -> shu funksiya ochiladigan eng past daraja
+KINO_LOCKED_TEXTS = {}
+for _lv, _txts in {
+    2: ["📊 Statistika", "👁 Kim nimani ko'rgan", "📩 Xabar yuborish", "👥 Foydalanuvchilar", "📣 Reklama", "📥 So'rovlar",
+        "🔗 Referal", "🔗 Do'st taklif qilish", "📢 Ommaviy xabar yuborish", "📣 Reklama joylash", "📋 Reklamalar ro'yxati",
+        "➖ Reklamani o'chirish"],
+    3: ["📺 Serial qo'shish", "➕ Seriallarga qism qo'shish", "🏷 Janr belgilash", "🏷 Kategoriyalar", "⭐ Tavsiyalar",
+        "📈 TOP reyting", "🤖 AI qidiruv", "🏆 Reyting", "🎲 Tasodifiy kino", "📮 Postlar", "⏰ Rejalashtirilgan postlar",
+        "🗓 Chiqish sanasini belgilash", "🖼 Cover", "📤 Eksport", "🚫 Nusxadan himoya"],
+    4: ["🔒 VIP kino qo'shish", "🔒 VIP qilib belgilash", "💳 To'lov tizimlar", "⚙️ Premium", "🏷 Promokodlar", "💰 Pullik kino qo'shish",
+        "💰 Pullik qilib belgilash", "✨ Animatsiyali emoji", "💎 Premium", "💎 VIP kinolar", "🏷 Promokod", "🎨 Dizayn"],
+    5: ["🌐 Web Panel", "🌐 Web panel", "🌐 Veb panel", "🌐 Veb panelga film qo'shish"],
+}.items():
+    for _t in _txts:
+        KINO_LOCKED_TEXTS[_t] = _lv
+
+
+def kino_level(info: dict) -> int:
+    if (info or {}).get("type") != "kino_pro":
+        return 5
+    try:
+        return max(1, min(5, int(info.get("kino_level", 5))))
+    except Exception:
+        return 5
+
+
+def kino_locked_level(info: dict, text) -> int:
+    """Tugma matni bu botning darajasida yopiq bo'lsa — kerakli darajani qaytaradi, aks holda 0."""
+    need = KINO_LOCKED_TEXTS.get(text or "", 0)
+    return need if need > kino_level(info) else 0
+
 running_bots = {}
 
 
@@ -1658,10 +1698,12 @@ def tariff_card_text(tid: str, t: dict) -> str:
         users_line = "♾ Cheksiz foydalanuvchi kuniga"
     else:
         users_line = f"👥 {t['daily_limit']:,} ta foydalanuvchi kuniga"
+    lvl = int(tid) if str(tid).isdigit() and int(tid) in KINO_LEVEL_DESC else 0
     return (
         f"<b>{t['name']}</b>\n"
         f"┣ 💵 Narxi: {t['price']:,} so'm/oy ({daily_price:,} so'm/kun)\n"
-        f"┗ {users_line}"
+        f"{'┣' if lvl else '┗'} {users_line}"
+        + (f"\n┗ 🧩 <b>{lvl}-daraja:</b> {KINO_LEVEL_DESC[lvl]}" if lvl else "")
     )
 
 
@@ -6548,6 +6590,8 @@ def setup_platform_bot(dp: Dispatcher):
             await callback.answer("Ruxsat yo'q.", show_alert=True)
             return
         target["tariff"] = tariff_id
+        if target.get("type") == "kino_pro" and str(tariff_id).isdigit():
+            target["kino_level"] = max(1, min(5, int(tariff_id)))
         save_data()
         tariff = get_tariff(tariff_id, target["type"])
         text, kb = mybot_detail_view(target)
@@ -10687,6 +10731,17 @@ def setup_kino_bot(dp: Dispatcher, token: str):
     def is_pro() -> bool:
         return info.get("type") == "kino_pro"
 
+    def lvl_kb(kb):
+        """Daraja bo'yicha yopiq tugmalarni menyudan olib tashlaydi (eski botlar — 5-daraja, o'zgarmaydi)."""
+        if kino_level(info) >= 5 or not isinstance(kb, ReplyKeyboardMarkup):
+            return kb
+        rows = []
+        for row in kb.keyboard:
+            r = [b for b in row if not kino_locked_level(info, getattr(b, "text", ""))]
+            if r:
+                rows.append(r)
+        return kb.model_copy(update={"keyboard": rows})
+
     def is_premium_user(uid: int) -> bool:
         return is_admin(info, uid) or is_premium_active(info, uid)
 
@@ -10709,7 +10764,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         if _wurl and any(kw_visible(_m) for _m in (info.get("movies") or {}).values()):
             # Klaviatura tugmasidagi web_app initData BERMAYDI (film yuborish ishlamaydi) — oddiy tugma, bosilganda inline web_app tugma chiqadi
             rows.append([KeyboardButton(text="🌐 Veb panel")])
-        return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+        return lvl_kb(ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True))
 
     def ultra_admin_kb():
         keyboard = [
@@ -10729,7 +10784,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         if get_kinopanel_url(info.get("id")):
             keyboard.append([KeyboardButton(text="🌐 Web Panel")])
         keyboard.append([KeyboardButton(text="⏪ Orqaga"), KeyboardButton(text="🎨 Dizayn")])
-        return ReplyKeyboardMarkup(keyboard=keyboard + get_global_button_rows(), resize_keyboard=True)
+        return lvl_kb(ReplyKeyboardMarkup(keyboard=keyboard + get_global_button_rows(), resize_keyboard=True))
 
     def code_pick_kb(prefix: str):
         # Kodlar tugmalari: qatorda 4 tadan, Telegram limiti sababli oxirgi 96 ta
@@ -10761,7 +10816,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         keyboard.append([KeyboardButton(text="📈 TOP reyting"), KeyboardButton(text="📤 Eksport")])
         keyboard.append([KeyboardButton(text="🌐 Veb panelga film qo'shish")])
         keyboard.append([KeyboardButton(text="◀️ Orqaga")])
-        return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+        return lvl_kb(ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True))
 
     def content_extra_kb():
         # Eski "Qo'shimcha amallar" ham endi xuddi shu menyu
@@ -10819,14 +10874,14 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         ], resize_keyboard=True)
 
     def settings_menu_kb():
-        return ReplyKeyboardMarkup(keyboard=[
+        return lvl_kb(ReplyKeyboardMarkup(keyboard=[
             [KeyboardButton(text="✏️ Salomlashuv matni"), KeyboardButton(text="📄 Yordam matni")],
             [KeyboardButton(text="🔔 Yangi kontent bildirishnomasi"), KeyboardButton(text="🛠 Texnik tanaffus")],
             [KeyboardButton(text="📅 Avtomatik hisobot"), KeyboardButton(text="🌐 Til")],
             [KeyboardButton(text="🔘 Film tagidagi tugmalar"), KeyboardButton(text="📝 Tavsif yo'q matni")],
             [KeyboardButton(text="✨ Animatsiyali emoji")],
             [KeyboardButton(text="◀️ Orqaga")],
-        ], resize_keyboard=True)
+        ], resize_keyboard=True))
 
     BACK_BUTTONS = {
         "🎬 Kontent", "🏷 Kategoriyalar", "⭐ Tavsiyalar", "📈 TOP reyting",
@@ -10906,6 +10961,33 @@ def setup_kino_bot(dp: Dispatcher, token: str):
     dp.message.outer_middleware(_KindRevMW())
     dp.message.outer_middleware(_KinoLangMW())
     dp.update.outer_middleware(_KinoTrackMW())
+
+    class _KinoLevelMW(BaseMiddleware):
+        """Daraja bo'yicha yopiq funksiyalarni to'sadi va qaysi darajada ochilishini aytadi."""
+        async def __call__(self, handler, event, payload):
+            try:
+                if kino_level(info) < 5:
+                    if isinstance(event, Message):
+                        need = kino_locked_level(info, event.text)
+                    elif isinstance(event, CallbackQuery):
+                        need = 4 if (event.data or "").startswith("kanim_") else 0
+                        need = need if need > kino_level(info) else 0
+                    else:
+                        need = 0
+                    if need:
+                        txt = (f"🔒 Bu funksiya botingizning {need}-darajasida ochiladi (hozir: {kino_level(info)}-daraja).\n"
+                               "Yuqori darajaga o'tish: Bot Creator → 🤖 Botlarim → botingiz → tarifni o'zgartirish.")
+                        if isinstance(event, Message):
+                            await event.answer(txt)
+                        else:
+                            await event.answer(txt, show_alert=True)
+                        return None
+            except Exception as e:
+                logging.warning(f"Daraja middleware xatosi (e'tiborsiz): {e}")
+            return await handler(event, payload)
+
+    dp.message.outer_middleware(_KinoLevelMW())
+    dp.callback_query.outer_middleware(_KinoLevelMW())
 
     class _KinoPermMW(BaseMiddleware):
         """🔐 Bot egasi bergan ruxsatlarni majburiy qiladi: admin o'ziga yopiq bo'limga kira olmaydi.
@@ -26288,6 +26370,8 @@ async def create_bot_record(token: str, bot_name: str, bot_type: str, uid: int, 
         "users": [],
         "stats": {},
     }
+    if bot_type == "kino_pro" and str(tariff_id).isdigit():
+        data["bots"][token]["kino_level"] = max(1, min(5, int(tariff_id)))
     if bot_type == "kino_pro" and media_kind in MEDIA_KINDS:
         _mk = MEDIA_KINDS[media_kind]
         _rec = data["bots"][token]
@@ -28631,6 +28715,8 @@ async def kw_api_watch(request):
 
 async def kw_page(request):
     token, info = kino_find_bot(request.query.get("b"))
+    if info and kino_level(info) < 5:
+        return web.Response(text="<meta name=viewport content='width=device-width,initial-scale=1'><body style='font-family:sans-serif;text-align:center;padding:40px'><h2>🔒 Veb sahifa</h2><p>Bu funksiya botning 5-darajasida ochiladi.</p>", content_type="text/html")
     return web.Response(
         text=KINOWEB_HTML.replace("__PALETTES__", theme_palettes_json()),
         content_type="text/html",
@@ -33011,6 +33097,9 @@ async def botstats_page(request):
 
 
 async def kinopanel_page(request):
+    _t, _i = kino_find_bot(request.query.get("b"))
+    if _i and kino_level(_i) < 5:
+        return web.Response(text="<meta name=viewport content='width=device-width,initial-scale=1'><body style='font-family:sans-serif;text-align:center;padding:40px'><h2>🔒 Veb panel</h2><p>Bu funksiya botning 5-darajasida ochiladi.</p>", content_type="text/html")
     return web.Response(
         text=KINOPANEL_HTML.replace("__PALETTES__", theme_palettes_json()),
         content_type="text/html",
