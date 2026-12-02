@@ -1504,6 +1504,67 @@ def autotext_apply(method):
 
 # Bot Creator platformasining o'ziga /start bosgan barcha foydalanuvchilar
 data.setdefault("platform_users", [])
+data.setdefault("platform_joined", {})       # {str(uid): ISO vaqt} — /start bosgan vaqt
+data.setdefault("platform_last_seen", {})    # {str(uid): ISO vaqt} — oxirgi faollik
+data.setdefault("platform_bot_blocked", [])  # botni o'zi bloklagan (yoki chiqib ketgan) foydalanuvchilar
+
+_last_seen_saved = [0.0]
+
+
+def platform_touch(uid: int):
+    """Foydalanuvchining oxirgi faolligini yozadi (diskka tez-tez yozmaslik uchun 60 soniyada bir saqlanadi)."""
+    try:
+        now = datetime.now()
+        data["platform_last_seen"][str(uid)] = now.isoformat(timespec="seconds")
+        if uid in data["platform_bot_blocked"]:
+            data["platform_bot_blocked"].remove(uid)
+        if now.timestamp() - _last_seen_saved[0] > 60:
+            _last_seen_saved[0] = now.timestamp()
+            save_data()
+    except Exception as e:
+        logging.info(f"platform_touch xatosi (e'tiborsiz): {e}")
+
+
+def platform_mark_blocked(uid: int, blocked: bool = True):
+    try:
+        lst = data["platform_bot_blocked"]
+        if blocked and uid not in lst:
+            lst.append(uid)
+            save_data()
+        elif not blocked and uid in lst:
+            lst.remove(uid)
+            save_data()
+    except Exception as e:
+        logging.info(f"platform_mark_blocked xatosi (e'tiborsiz): {e}")
+
+
+def _dt_or_none(v):
+    try:
+        return datetime.fromisoformat(v) if v else None
+    except Exception:
+        return None
+
+
+def platform_stats_numbers() -> dict:
+    now = datetime.now()
+    today0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    joined = [_dt_or_none(v) for v in data["platform_joined"].values()]
+    seen = [_dt_or_none(v) for v in data["platform_last_seen"].values()]
+    users = set(data["platform_users"])
+    blocked_bot = [u for u in data["platform_bot_blocked"] if u in users]
+    return {
+        "total": len(users),
+        "new_today": sum(1 for d in joined if d and d >= today0),
+        "new_yesterday": sum(1 for d in joined if d and today0 - timedelta(days=1) <= d < today0),
+        "new_7d": sum(1 for d in joined if d and d >= now - timedelta(days=7)),
+        "new_30d": sum(1 for d in joined if d and d >= now - timedelta(days=30)),
+        "online_5m": sum(1 for d in seen if d and d >= now - timedelta(minutes=5)),
+        "active_24h": sum(1 for d in seen if d and d >= now - timedelta(hours=24)),
+        "active_7d": sum(1 for d in seen if d and d >= now - timedelta(days=7)),
+        "bot_blocked": len(blocked_bot),
+        "admin_blocked": len([u for u in data["blocked_users"] if u in users]),
+        "untracked": sum(1 for u in users if str(u) not in data["platform_joined"]),
+    }
 
 # Bot Creator platformasining referal tizimi
 data.setdefault("platform_referrals", {})    # {str(referrer_uid): [referred_uid, ...]}
@@ -1759,6 +1820,14 @@ async def ask_gemini(prompt: str) -> str:
 class NewBotFlow(StatesGroup):
     waiting_token = State()
     waiting_tariff = State()
+
+
+class BcHist(StatesGroup):
+    uid = State()
+
+
+class BcPromoAdd(StatesGroup):
+    waiting = State()
 
 
 class NewPlatformFlow(StatesGroup):
@@ -2969,29 +3038,8 @@ def setup_platform_bot(dp: Dispatcher):
             [KeyboardButton(text="📩 Murojaat"), KeyboardButton(text="📖 Qo'llanma")],
         ]
         if is_full_admin(uid):
-            # get_adminapp_url() fayl pastida e'lon qilingan — bu blok esa import paytida ishlaydi (NameError bo'lardi),
-            # shuning uchun bu yerda uni xavfsiz tarzda chaqiramiz (yo'q bo'lsa, o'sha mantiq muhit o'zgaruvchilari bo'yicha).
-            _aurl_fn = globals().get("get_adminapp_url")
-            _aurl = _aurl_fn() if _aurl_fn else (os.getenv("MINIAPP_URL") or os.getenv("RAILWAY_PUBLIC_DOMAIN") or "")
-            if _aurl:
-                pass   # Admin panel endi klaviatura yonidagi Menu tugmasida («Admin»)
-            else:
-                # Mini app URL yo'q bo'lsa, admin panelsiz qolmasligi uchun eski tugmalar saqlanadi
-                keyboard.append([KeyboardButton(text="📊 Statistika"), KeyboardButton(text="➕ Hisob qo'shish")])
-                keyboard.append([KeyboardButton(text="➖ Hisob ayirish")])
-                keyboard.append([KeyboardButton(text="💵 Tariflar"), KeyboardButton(text="💳 To'lov tizimlar")])
-                keyboard.append([KeyboardButton(text="⭐ Stars kursi"), KeyboardButton(text="👥 Hamkor-adminlar")])
-                keyboard.append([KeyboardButton(text="🎁 Sinov/Pullik")])
-                keyboard.append([KeyboardButton(text="🚀 Ultra statistika"), KeyboardButton(text="🏆 Top referal")])
-                keyboard.append([KeyboardButton(text="🔝 TOP faol")])
-                keyboard.append([KeyboardButton(text="📢 Majburiy obuna")])
-                keyboard.append([KeyboardButton(text="🔍 Foydalanuvchi qidirish"), KeyboardButton(text="🚫 Bloklash")])
-                keyboard.append([KeyboardButton(text="🗑 Botni o'chirish"), KeyboardButton(text="📅 Tugayotgan botlar")])
-                keyboard.append([KeyboardButton(text="📢 Barchaga xabar"), KeyboardButton(text="📤 Zaxira nusxa")])
-                if uid == ADMIN_ID:
-                    keyboard.append([KeyboardButton(text="👑 To'liq admin qo'shish/olib tashlash")])
-            keyboard.append([KeyboardButton(text="✨ Animatsiya"), KeyboardButton(text="🎨 Ranglar")])
-            keyboard.append([KeyboardButton(text="📝 Matnlar")])
+            # Barcha admin bo'limlari (Mini App'dagilar ham) «🛠 Boshqaruv» ichida
+            keyboard.append([KeyboardButton(text="🛠 Boshqaruv")])
         elif str(uid) in data["sub_admins"]:
             keyboard.append([KeyboardButton(text="➕ Hisob qo'shish"), KeyboardButton(text="💼 Mening daromadim")])
         return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
@@ -3010,6 +3058,34 @@ def setup_platform_bot(dp: Dispatcher):
     except Exception as _e:
         logging.info(f"Tugmalar katalogini to'ldirishda xato (e'tiborsiz): {_e}")
 
+    class _PlatformSeenMW(BaseMiddleware):
+        async def __call__(self, handler, event, mw_data):
+            try:
+                u = getattr(event, "from_user", None)
+                if u and not u.is_bot and uid_known(u.id):
+                    platform_touch(u.id)
+            except Exception:
+                pass
+            return await handler(event, mw_data)
+
+    def uid_known(uid):
+        return uid in data["platform_users"]
+
+    dp.message.outer_middleware(_PlatformSeenMW())
+    dp.callback_query.outer_middleware(_PlatformSeenMW())
+
+    @dp.my_chat_member(F.chat.type == "private")
+    async def platform_my_chat_member(event: ChatMemberUpdated):
+        try:
+            uid = event.from_user.id
+            st = event.new_chat_member.status
+            if st in (ChatMemberStatus.KICKED, ChatMemberStatus.LEFT):
+                platform_mark_blocked(uid, True)
+            elif st in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                platform_mark_blocked(uid, False)
+        except Exception as e:
+            logging.warning(f"platform my_chat_member xatosi: {e}")
+
     @dp.message(Command("start"))
     async def main_start(message: Message):
         uid = message.from_user.id
@@ -3025,6 +3101,7 @@ def setup_platform_bot(dp: Dispatcher):
         is_new = uid not in data["platform_users"]
         if is_new:
             data["platform_users"].append(uid)
+            data["platform_joined"][str(uid)] = datetime.now().isoformat(timespec="seconds")
             if len(args) > 1 and args[1].startswith("ref_"):
                 try:
                     ref_uid = int(args[1].split("_", 1)[1])
@@ -3067,6 +3144,347 @@ def setup_platform_bot(dp: Dispatcher):
 
     async def show_platform_main_menu(message: Message):
         await message.answer(platform_welcome_text(), reply_markup=main_menu_kb(message.from_user.id))
+
+    # ===================== 🛠 BOSHQARUV — Mini App'dagi barcha bo'limlar bot ichida =====================
+    def bc_kb(uid: int):
+        rows = [
+            ["📊 Statistika", "👥 Foydalanuvchilar"],
+            ["🤖 Botlar", "📅 Tugayotgan botlar"],
+            ["➕ Hisob qo'shish", "➖ Hisob ayirish"],
+            ["🧾 Hisob tarixi", "💵 Tariflar"],
+            ["💳 To'lov tizimlar", "⭐ Stars kursi"],
+            ["👥 Hamkor-adminlar", "🎁 Sinov/Pullik"],
+            ["📢 Majburiy obuna", "🧩 BOTLAR menyusi"],
+            ["🎟 Promo-kodlar", "🚫 Bloklanganlar"],
+            ["🏆 Top referal", "🔝 TOP faol"],
+            ["🔍 Foydalanuvchi qidirish", "🚫 Bloklash"],
+            ["📢 Barchaga xabar", "📤 Zaxira nusxa"],
+            ["🗑 Botni o'chirish", "⚙️ Tizim"],
+            ["✨ Animatsiya", "🎨 Ranglar", "📝 Matnlar"],
+        ]
+        if uid == ADMIN_ID:
+            rows.append(["👑 To'liq admin qo'shish/olib tashlash"])
+        rows.append(["◀️ Bosh menyu"])
+        return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in r] for r in rows], resize_keyboard=True)
+
+    @dp.message(Command("boshqaruv"))
+    @dp.message(F.text == "🛠 Boshqaruv")
+    async def bc_open(message: Message, state: FSMContext):
+        if not is_full_admin(message.from_user.id):
+            return
+        await state.clear()
+        await message.answer("🛠 <b>Boshqaruv paneli</b>\n\nKerakli bo'limni tanlang 👇", reply_markup=bc_kb(message.from_user.id))
+
+    @dp.message(F.text == "◀️ Bosh menyu")
+    async def bc_back(message: Message, state: FSMContext):
+        if not is_full_admin(message.from_user.id):
+            return
+        await state.clear()
+        await show_platform_main_menu(message)
+
+    @dp.callback_query(F.data == "bc_noop")
+    async def bc_noop(callback: CallbackQuery):
+        await callback.answer()
+
+    def bc_pager(prefix: str, page: int, total: int, per: int):
+        pages = max(1, (total + per - 1) // per)
+        row = []
+        if page > 0:
+            row.append(InlineKeyboardButton(text="◀️", callback_data=f"{prefix}_{page - 1}"))
+        row.append(InlineKeyboardButton(text=f"{page + 1}/{pages}", callback_data="bc_noop"))
+        if page < pages - 1:
+            row.append(InlineKeyboardButton(text="▶️", callback_data=f"{prefix}_{page + 1}"))
+        return row
+
+    def bc_uname(uid) -> str:
+        return html_escape(str((data["platform_user_info"].get(str(uid), {}) or {}).get("username") or "—"))
+
+    # ---- 👥 Foydalanuvchilar ----
+    def bc_users_view(page: int):
+        uids = list(reversed(list(data["platform_users"])))
+        per = 15
+        page = max(0, min(page, max(0, (len(uids) - 1) // per)))
+        lines = []
+        for u in uids[page * per:(page + 1) * per]:
+            blk = " 🚫" if u in data["blocked_users"] else ""
+            lines.append(f"<code>{u}</code> {bc_uname(u)} — {data['user_balances'].get(str(u), 0):,} so'm{blk}")
+        text = (f"👥 <b>Foydalanuvchilar</b>: {len(uids)} ta (yangilari birinchi)\n\n" + ("\n".join(lines) or "Hozircha yo'q.")
+                + "\n\n🔍 Qidirish: «🔍 Foydalanuvchi qidirish»")
+        return text, InlineKeyboardMarkup(inline_keyboard=[bc_pager("bcus", page, len(uids), per)])
+
+    @dp.message(F.text == "👥 Foydalanuvchilar")
+    async def bc_users(message: Message):
+        if not is_full_admin(message.from_user.id):
+            return
+        t, kb = bc_users_view(0)
+        await message.answer(t, reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("bcus_"))
+    async def bc_users_cb(callback: CallbackQuery):
+        if not is_full_admin(callback.from_user.id):
+            return
+        t, kb = bc_users_view(int(callback.data.split("_")[1]))
+        try:
+            await callback.message.edit_text(t, reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer()
+
+    # ---- 🤖 Botlar ----
+    def bc_bots_view(page: int):
+        bots = list(data["bots"].values())
+        per = 8
+        page = max(0, min(page, max(0, (len(bots) - 1) // per)))
+        lines = []
+        for b in bots[page * per:(page + 1) * per]:
+            try:
+                price = get_bot_tariff(b)["price"]
+            except Exception:
+                price = 0
+            lines.append(f"{'✅' if is_active(b) else '⛔'} <b>{html_escape(str(b.get('name', '?')))}</b> — {html_escape(str(BOT_TYPES.get(b.get('type'), b.get('type'))))}\n"
+                         f"   egasi <code>{b.get('admin_id')}</code> • {price:,} so'm/oy • #{b.get('id')}")
+        text = f"🤖 <b>Botlar</b>: {len(bots)} ta\n\n" + ("\n\n".join(lines) or "Hozircha yo'q.") + "\n\n🗑 O'chirish: «🗑 Botni o'chirish»"
+        return text, InlineKeyboardMarkup(inline_keyboard=[bc_pager("bcbt", page, len(bots), per)])
+
+    @dp.message(F.text == "🤖 Botlar")
+    async def bc_bots(message: Message):
+        if not is_full_admin(message.from_user.id):
+            return
+        t, kb = bc_bots_view(0)
+        await message.answer(t, reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("bcbt_"))
+    async def bc_bots_cb(callback: CallbackQuery):
+        if not is_full_admin(callback.from_user.id):
+            return
+        t, kb = bc_bots_view(int(callback.data.split("_")[1]))
+        try:
+            await callback.message.edit_text(t, reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer()
+
+    # ---- 🧾 Hisob tarixi ----
+    @dp.message(F.text == "🧾 Hisob tarixi")
+    async def bc_hist_start(message: Message, state: FSMContext):
+        if not is_full_admin(message.from_user.id):
+            return
+        await state.set_state(BcHist.uid)
+        await message.answer("🧾 Foydalanuvchi ID raqamini yuboring (bekor qilish: /cancel):")
+
+    @dp.message(BcHist.uid)
+    async def bc_hist_show(message: Message, state: FSMContext):
+        if not is_full_admin(message.from_user.id):
+            return
+        try:
+            uid = int((message.text or "").strip())
+        except ValueError:
+            await message.answer("❌ Faqat ID raqam yuboring (bekor qilish: /cancel).")
+            return
+        await state.clear()
+        await message.answer(f"👤 {bc_uname(uid)} (<code>{uid}</code>)\n\n" + history_text(uid), reply_markup=bc_kb(message.from_user.id))
+
+    # ---- 🧩 BOTLAR menyusi ----
+    def bc_menu_view():
+        lines, rows = [], []
+        stt = {"on": "✅ yoqilgan", "off": "⏸ o'chiq", "pending": "🆕 menyuda yo'q"}
+        for it in _botmenu_items():
+            lines.append(f"{html_escape(it['name'])} — {stt[it['status']]} ({it['bots']} bot)")
+            t = it["type"]
+            nm = str(it["name"])[:22]
+            if it["status"] == "pending":
+                rows.append([InlineKeyboardButton(text=f"➕ {nm}", callback_data=f"bcmn_add_{t}")])
+            else:
+                rows.append([InlineKeyboardButton(text=("⏸ " if it["status"] == "on" else "▶️ ") + nm, callback_data=f"bcmn_tog_{t}"),
+                             InlineKeyboardButton(text="🗑", callback_data=f"bcmn_del_{t}")])
+        return "🧩 <b>BOTLAR menyusi</b>\n(foydalanuvchilar bot yaratishda ko'radigan turlar)\n\n" + "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @dp.message(F.text == "🧩 BOTLAR menyusi")
+    async def bc_menu(message: Message):
+        if not is_full_admin(message.from_user.id):
+            return
+        t, kb = bc_menu_view()
+        await message.answer(t, reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("bcmn_"))
+    async def bc_menu_cb(callback: CallbackQuery):
+        if not is_full_admin(callback.from_user.id):
+            return
+        _, act, bt = callback.data.split("_", 2)
+        if bt not in BOT_TYPES or bt in MENU_HIDDEN_TYPES:
+            await callback.answer("Noto'g'ri tur", show_alert=True)
+            return
+        menu = data["bot_menu"]
+        if act == "add":
+            menu.setdefault(bt, {"name": BOT_TYPES[bt], "enabled": True})
+        elif act == "tog" and bt in menu:
+            menu[bt]["enabled"] = not menu[bt].get("enabled", True)
+        elif act == "del":
+            menu.pop(bt, None)   # avval yaratilgan botlarga tegilmaydi
+        save_data()
+        t, kb = bc_menu_view()
+        try:
+            await callback.message.edit_text(t, reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer("✅")
+
+    # ---- 🎟 Promo-kodlar ----
+    def bc_promo_view():
+        lines, rows = [], []
+        for c, p in data["promo_codes"].items():
+            on = p.get("active", True)
+            lim = p.get("max_uses", 0) or "∞"
+            lines.append(f"{'✅' if on else '⏸'} <code>{html_escape(c)}</code> — {p['amount']:,} so'm • {len(p.get('used_by', []))}/{lim}")
+            rows.append([InlineKeyboardButton(text=("⏸ " if on else "▶️ ") + c[:20], callback_data=f"bcpr_tog_{c}"[:64]),
+                         InlineKeyboardButton(text="🗑", callback_data=f"bcpr_del_{c}"[:64])])
+        rows.append([InlineKeyboardButton(text="➕ Yangi promo-kod", callback_data="bcpr_new")])
+        return "🎟 <b>Promo-kodlar</b>\n\n" + ("\n".join(lines) or "Hozircha yo'q."), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @dp.message(F.text == "🎟 Promo-kodlar")
+    async def bc_promo(message: Message):
+        if not is_full_admin(message.from_user.id):
+            return
+        t, kb = bc_promo_view()
+        await message.answer(t, reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("bcpr_"))
+    async def bc_promo_cb(callback: CallbackQuery, state: FSMContext):
+        if not is_full_admin(callback.from_user.id):
+            return
+        parts = callback.data.split("_", 2)
+        act = parts[1]
+        if act == "new":
+            await state.set_state(BcPromoAdd.waiting)
+            await callback.message.answer("🎟 Yangi promo-kod: <b>KOD SUMMA LIMIT</b> ko'rinishida yuboring.\nMasalan: <code>YANGI50 5000 100</code>\n(LIMIT 0 — cheksiz). Bekor qilish: /cancel")
+            await callback.answer()
+            return
+        code = parts[2] if len(parts) > 2 else ""
+        if act == "tog" and code in data["promo_codes"]:
+            p = data["promo_codes"][code]
+            p["active"] = not p.get("active", True)
+        elif act == "del":
+            data["promo_codes"].pop(code, None)
+        save_data()
+        t, kb = bc_promo_view()
+        try:
+            await callback.message.edit_text(t, reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer("✅")
+
+    @dp.message(BcPromoAdd.waiting)
+    async def bc_promo_add(message: Message, state: FSMContext):
+        if not is_full_admin(message.from_user.id):
+            return
+        parts = (message.text or "").split()
+        try:
+            code = promo_normalize(parts[0])
+            amount = int(parts[1])
+            max_uses = int(parts[2]) if len(parts) > 2 else 0
+            if not code or amount <= 0 or max_uses < 0:
+                raise ValueError
+        except (ValueError, IndexError):
+            await message.answer("❌ Format: <code>KOD SUMMA LIMIT</code> (masalan <code>YANGI50 5000 100</code>). Bekor qilish: /cancel")
+            return
+        old = data["promo_codes"].get(code, {})
+        data["promo_codes"][code] = {"amount": amount, "max_uses": max_uses, "used_by": old.get("used_by", []),
+                                     "active": True, "created_at": old.get("created_at") or datetime.now().isoformat(timespec="seconds")}
+        save_data()
+        await state.clear()
+        t, kb = bc_promo_view()
+        await message.answer("✅ Saqlandi.", reply_markup=bc_kb(message.from_user.id))
+        await message.answer(t, reply_markup=kb)
+
+    # ---- 🚫 Bloklanganlar ----
+    def bc_blocked_view():
+        rows, lines = [], []
+        for u in list(data["blocked_users"])[:40]:
+            lines.append(f"<code>{u}</code> {bc_uname(u)}")
+            rows.append([InlineKeyboardButton(text=f"✅ Blokdan chiqarish: {u}", callback_data=f"bcbl_{u}")])
+        return f"🚫 <b>Bloklanganlar</b>: {len(data['blocked_users'])} ta\n\n" + ("\n".join(lines) or "Hech kim bloklanmagan."), InlineKeyboardMarkup(inline_keyboard=rows)
+
+    @dp.message(F.text == "🚫 Bloklanganlar")
+    async def bc_blocked(message: Message):
+        if not is_full_admin(message.from_user.id):
+            return
+        t, kb = bc_blocked_view()
+        await message.answer(t, reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("bcbl_"))
+    async def bc_blocked_cb(callback: CallbackQuery):
+        if not is_full_admin(callback.from_user.id):
+            return
+        try:
+            uid = int(callback.data.split("_")[1])
+        except ValueError:
+            return
+        if uid in data["blocked_users"]:
+            data["blocked_users"].remove(uid)
+            save_data()
+            try:
+                await callback.bot.send_message(uid, "✅ Siz Bot Creator'da blokdan chiqarildingiz. /start bosing.")
+            except Exception:
+                pass
+        t, kb = bc_blocked_view()
+        try:
+            await callback.message.edit_text(t, reply_markup=kb)
+        except Exception:
+            pass
+        await callback.answer("✅ Blokdan chiqarildi")
+
+    # ---- ⚙️ Tizim (+ Mini App va Mini App rangi) ----
+    @dp.message(F.text == "⚙️ Tizim")
+    async def bc_system(message: Message):
+        if not is_full_admin(message.from_user.id):
+            return
+        bots = list(data["bots"].values())
+        act = sum(1 for b in bots if is_active(b))
+        text = (
+            "⚙️ <b>Tizim</b>\n\n"
+            f"🤖 Botlar: <b>{len(bots)}</b> (faol: {act})\n"
+            f"👥 Foydalanuvchilar: <b>{len(data['platform_users'])}</b>\n"
+            f"🚫 Bloklanganlar: <b>{len(data['blocked_users'])}</b>\n"
+            f"💾 Baza: {'✅ MongoDB' if mongo_collection is not None else '⚠️ fayl (MongoDB ulanmagan)'}\n"
+            f"🎨 Mini App rangi: <b>{html_escape(data.get('miniapp_theme') or 'standart')}</b>"
+        )
+        rows = []
+        aurl = get_adminapp_url()
+        if aurl:
+            me = await message.bot.get_me()
+            sep = "&" if "?" in aurl else "?"
+            rows.append([InlineKeyboardButton(text="🌐 Admin Mini App", web_app=WebAppInfo(url=f"{aurl}{sep}bot={me.username}"))])
+        rows.append([InlineKeyboardButton(text="🎨 Mini App rangini tanlash", callback_data="bcth_menu")])
+        await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    @dp.callback_query(F.data.startswith("bcth_"))
+    async def bc_theme_cb(callback: CallbackQuery):
+        if not is_full_admin(callback.from_user.id):
+            return
+        key = callback.data[5:]
+        if key == "menu":
+            rows, row = [], []
+            for fam, p in THEME_PALETTES.items():
+                row.append(InlineKeyboardButton(text=str(p.get("name", fam)), callback_data=f"bcth_{fam}-3"))
+                if len(row) == 2:
+                    rows.append(row)
+                    row = []
+            if row:
+                rows.append(row)
+            rows.append([InlineKeyboardButton(text="♻️ Standart", callback_data="bcth_default")])
+            await callback.message.answer("🎨 Mini App rangini tanlang:", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+            await callback.answer()
+            return
+        if key == "default":
+            key = ""
+        elif not theme_color(key):
+            await callback.answer("Noto'g'ri rang", show_alert=True)
+            return
+        data["miniapp_theme"] = key
+        save_data()
+        await callback.answer("✅ Saqlandi")
+        await callback.message.answer(f"🎨 Mini App rangi: <b>{html_escape(key or 'standart')}</b>")
+    # ===================== /BOSHQARUV =====================
 
     # ---------- 📖 Qo'llanma: 5 qadamli menyu (ochiladigan iqtibos matnlari bilan) ----------
     GUIDE_MENU_TEXT = "📖 <b>QO'LLANMALAR</b>\nKerakli mavzuni tanlang 👇"
@@ -3613,6 +4031,9 @@ def setup_platform_bot(dp: Dispatcher):
             try:
                 await callback.bot.send_message(uid, text)
                 sent += 1
+            except TelegramForbiddenError:
+                platform_mark_blocked(uid, True)
+                failed += 1
             except Exception:
                 failed += 1
             await asyncio.sleep(0.05)
@@ -4041,6 +4462,7 @@ def setup_platform_bot(dp: Dispatcher):
     async def platform_stats(message: Message):
         if not is_full_admin(message.from_user.id):
             return
+        st = platform_stats_numbers()
         total_bots = len(data["bots"])
         active_bots = sum(1 for i in data["bots"].values() if is_active(i))
         total_balance = sum(data["user_balances"].values())
@@ -4053,7 +4475,20 @@ def setup_platform_bot(dp: Dispatcher):
         ) or "   • hali botlar yo'q"
         await message.answer(
             "📊 <b>Platforma statistikasi</b>\n\n"
-            f"👤 Bot Creator'ga kirgan odamlar: {len(data['platform_users']):,}\n\n"
+            f"👤 Jami obunachilar: {st['total']:,}\n\n"
+            "🆕 <b>Yangi obunachilar</b>\n"
+            f"   • Bugun: {st['new_today']:,}\n"
+            f"   • Kecha: {st['new_yesterday']:,}\n"
+            f"   • Oxirgi 7 kun: {st['new_7d']:,}\n"
+            f"   • Oxirgi 30 kun: {st['new_30d']:,}\n\n"
+            "🟢 <b>Faollik</b>\n"
+            f"   • Hozir onlayn (5 daqiqa): {st['online_5m']:,}\n"
+            f"   • So'nggi 24 soatda: {st['active_24h']:,}\n"
+            f"   • So'nggi 7 kunda: {st['active_7d']:,}\n\n"
+            "🚫 <b>Bloklaganlar</b>\n"
+            f"   • Botni bloklaganlar: {st['bot_blocked']:,}\n"
+            f"   • Admin bloklaganlar: {st['admin_blocked']:,}\n\n"
+            f"<i>ℹ️ Kuzatuv yoqilgunga qadar kirganlar ({st['untracked']:,} ta) uchun qo'shilgan sana noma'lum — ular yangi hisobiga kirmaydi.</i>\n\n"
             f"🤖 Jami botlar: {total_bots}\n"
             f"🟢 Faol botlar: {active_bots}\n\n"
             f"📁 <b>Turlari bo'yicha:</b>\n{type_lines}\n\n"
@@ -25463,18 +25898,18 @@ async def setup_public_menu(bot):
         logging.error(f"Menyu tugmasini (buyruqlar) o'rnatishda xato: {e}")
 
 
+ADMIN_COMMANDS = PUBLIC_COMMANDS + [("boshqaruv", "🛠 Boshqaruv paneli")]
+
+
 async def set_admin_menu_button(bot, uid: int) -> bool:
-    """Berilgan admin chatida klaviatura yonidagi Menu tugmasini «Admin» panelga o'rnatadi (boshqalarga tegmaydi)."""
-    aurl = get_adminapp_url()
-    if not aurl or not uid:
+    """Admin chatida klaviatura yonidagi Menu tugmasi buyruqlar ro'yxatini ochadi; adminga qo'shimcha /boshqaruv ko'rinadi.
+    (Mini App endi «🛠 Boshqaruv → ⚙️ Tizim» ichidagi tugma orqali ochiladi.)"""
+    if not uid:
         return False
     try:
-        me = await bot.get_me()
-        sep = "&" if "?" in aurl else "?"
-        await bot.set_chat_menu_button(
-            chat_id=uid,
-            menu_button=MenuButtonWebApp(text="Admin", web_app=WebAppInfo(url=f"{aurl}{sep}bot={me.username}")),
-        )
+        await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in ADMIN_COMMANDS],
+                                  scope=BotCommandScopeChat(chat_id=uid))
+        await bot.set_chat_menu_button(chat_id=uid, menu_button=MenuButtonCommands())
         return True
     except Exception as e:
         logging.info(f"Admin menyu tugmasi o'rnatilmadi ({uid}): {e}")
@@ -26082,6 +26517,7 @@ async def api_admin_stats(request):
         type_counts[b["type"]] = type_counts.get(b["type"], 0) + 1
     return web.json_response({
         "platform_users": len(data["platform_users"]),
+        "user_stats": platform_stats_numbers(),
         "total_bots": len(data["bots"]),
         "active_bots": sum(1 for i in data["bots"].values() if is_active(i)),
         "type_counts": [{"type": BOT_TYPES.get(bt, bt), "count": c} for bt, c in sorted(type_counts.items(), key=lambda x: x[1], reverse=True)],
@@ -32674,11 +33110,11 @@ async def main():
     await setup_public_menu(main_bot)
 
     miniapp_url = get_miniapp_url()
+    # To'liq adminlar uchun Menu tugmasi — buyruqlar (/boshqaruv)
+    for _aid in {ADMIN_ID, *data["full_admins"]}:
+        await set_admin_menu_button(main_bot, _aid)
     if miniapp_url:
         logging.info(f"Mini App manzili: {miniapp_url}")
-        # To'liq adminlar uchun klaviatura yonidagi Menu tugmasi — «Admin» panel
-        for _aid in {ADMIN_ID, *data["full_admins"]}:
-            await set_admin_menu_button(main_bot, _aid)
     else:
         logging.warning(
             "MINIAPP_URL yoki RAILWAY_PUBLIC_DOMAIN topilmadi — Mini App menyu tugmasi sozlanmadi. "
