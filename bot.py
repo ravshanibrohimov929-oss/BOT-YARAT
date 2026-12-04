@@ -3193,7 +3193,7 @@ def setup_platform_bot(dp: Dispatcher):
             ["📊 Statistika", "👥 Foydalanuvchilar"],
             ["🤖 Botlar", "📅 Tugayotgan botlar"],
             ["➕ Hisob qo'shish", "➖ Hisob ayirish"],
-            ["🧾 Hisob tarixi", "💵 Tariflar"],
+            ["🧾 Hisob tarixi", "💵 Narxlar"],
             ["💳 To'lov tizimlar", "⭐ Stars kursi"],
             ["👥 Hamkor-adminlar", "🎁 Sinov/Pullik"],
             ["📢 Majburiy obuna", "🧩 BOTLAR menyusi"],
@@ -4984,13 +4984,13 @@ def setup_platform_bot(dp: Dispatcher):
         await callback.answer()
 
     @dp.message(Command("prices"))
-    @dp.message(F.text == "💵 Tariflar")
+    @dp.message(F.text.in_({"💵 Narxlar", "💵 Tariflar"}))
     async def prices_panel(message: Message):
         if not is_full_admin(message.from_user.id):
             return
         buttons = [
             [InlineKeyboardButton(
-                text=f"💎 {t['name']} — {t['price']:,} so'm/oy ({tariff_limit_text(t)})",
+                text=(f"{tid}-daraja · " if str(tid).isdigit() and int(tid) in KINO_LEVEL_DESC else "💎 ") + f"{t['name']} — {t['price']:,} so'm/oy",
                 callback_data=f"edittariff_p_{tid}",
             )]
             for tid, t in data["pro_tariffs"].items()
@@ -5006,8 +5006,8 @@ def setup_platform_bot(dp: Dispatcher):
                 callback_data=f"edittypeprice_{bt}",
             )])
         await message.answer(
-            "💰 <b>Tariflarni boshqarish</b>\n\n"
-            "Narxini o'zgartirish uchun tanlang:",
+            "💰 <b>Narxlar</b>\n\n"
+            "🎬 Kino bot darajalari (1–5) va boshqa bot turlari narxi. O'zgartirish uchun tanlang:",
             reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
         )
 
