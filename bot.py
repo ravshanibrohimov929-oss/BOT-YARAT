@@ -780,8 +780,8 @@ DEFAULT_OTHER_BOT_PRICE = 35_000  # kino'dan boshqa barcha bot turlari uchun yag
 # 🎬 KINO BOT DARAJALARI (1..5). Daraja tarif bilan birga tanlanadi (tarif raqami = daraja).
 # 5-daraja — hozirgi to'liq bot. info["kino_level"] yo'q (eski) botlar 5-daraja hisoblanadi — hech narsa yo'qolmaydi.
 KINO_LEVEL_DESC = {
-    1: "🎬 Kino kodi orqali yuborish • 🔐 majburiy obuna • 🎞 kino qo'shish/o'chirish",
-    2: "➕ 1-daraja + 📊 statistika • 📩 ommaviy xabar • 👥 foydalanuvchilar • 📣 reklama • 🔗 referal",
+    1: "🎬 Kino kodi orqali yuborish • 🔐 majburiy obuna • 🎞 kino qo'shish/o'chirish • 📊 statistika",
+    2: "➕ 1-daraja + 👁 kim nimani ko'rgan • 📩 ommaviy xabar • 👥 foydalanuvchilar • 📣 reklama • 🔗 referal",
     3: "➕ 2-daraja + 📺 serial • 🏷 janr/kategoriya • ⭐ tavsiya • 🤖 AI qidiruv • 📮 postlar",
     4: "➕ 3-daraja + 💎 VIP • 💳 to'lov/Premium • 🏷 promokod • 💰 pullik kino • ✨ animatsiya",
     5: "➕ 4-daraja + 🌐 veb admin panel va xalq uchun veb sahifa — to'liq bot",
@@ -789,7 +789,7 @@ KINO_LEVEL_DESC = {
 # tugma matni -> shu funksiya ochiladigan eng past daraja
 KINO_LOCKED_TEXTS = {}
 for _lv, _txts in {
-    2: ["📊 Statistika", "👁 Kim nimani ko'rgan", "📩 Xabar yuborish", "👥 Foydalanuvchilar", "📣 Reklama", "📥 So'rovlar",
+    2: ["👁 Kim nimani ko'rgan", "📩 Xabar yuborish", "👥 Foydalanuvchilar", "📣 Reklama", "📥 So'rovlar",
         "🔗 Referal", "🔗 Do'st taklif qilish", "📢 Ommaviy xabar yuborish", "📣 Reklama joylash", "📋 Reklamalar ro'yxati",
         "➖ Reklamani o'chirish"],
     3: ["📺 Serial qo'shish", "➕ Seriallarga qism qo'shish", "🏷 Janr belgilash", "🏷 Kategoriyalar", "⭐ Tavsiyalar",
