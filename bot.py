@@ -686,6 +686,7 @@ auto_style_request_middleware = _make_style_middleware(False)
 BOT_TYPES = {
     "kino_pro": "🎬 Media bot",
     "shop": "🛒 Savdo bot",
+    "paqildoq": "🧨 Paqildoq bot",
     "ai": "🤖 AI-yordamchi bot",
     "money": "💱 Pul (valyuta) bot",
     "translate": "🌐 Tarjimon bot",
@@ -755,6 +756,7 @@ DEFAULT_PRICES = {
     "kino_pro": 120_000,
     "ai": 120_000,
     "shop": 120_000,
+    "paqildoq": 120_000,
     "money": 120_000,
     "translate": 120_000,
     "taxi": 120_000,
@@ -1039,6 +1041,16 @@ try:
             data[_k].pop("hub", None)
     data.pop("_hub_menu_added", None)
     save_data()
+except Exception:
+    pass
+
+
+# Yangi «Paqildoq bot» turi bir marta avtomatik menyuga qo'shiladi
+try:
+    if "paqildoq" not in data["bot_menu"] and not data.get("_pq_menu_added"):
+        data["bot_menu"]["paqildoq"] = {"name": BOT_TYPES["paqildoq"], "enabled": True}
+        data["_pq_menu_added"] = True
+        save_data()
 except Exception:
     pass
 
@@ -1738,6 +1750,12 @@ BOT_DESCRIPTIONS = {
         "🏷 Kategoriyalar, ⭐ tavsiyalar, 📈 TOP reyting, baholash, 🗓 rejalashtirilgan "
         "chiqarish, 👮 moderatorlar, 📣 reklama va yana ko'p narsa ham bor.\n\n"
         "⚙️ Barcha boshqaruv admin panel orqali amalga oshiriladi."
+    ),
+    "paqildoq": (
+        "<i>Paqildoq, petarda va salyut sotish uchun tayyor onlayn do'kon boti.</i>\n\n"
+        "🧨 Mijoz bo'lim → mahsulot → miqdor (blok/dona) tanlaydi, 📍 manzilini yuboradi, dastavka uchun to'lab chekni yuboradi.\n\n"
+        "⚙️ Admin panelda 20 dan ortiq funksiya: mahsulot/narx/rasm, qoldiq, aksiya, kategoriyalar, buyurtmalar (tasdiq/yetkazildi/bekor), "
+        "karta va dastavka narxi, promo-kodlar, ommaviy xabar, bloklash, top mahsulotlar, moderatorlar, CSV eksport, texnik tanaffus, majburiy obuna."
     ),
     "shop": (
         "<i>Ushbu bot orqali siz mahsulotlaringizni ro'yxatga olib, mijozlaringizga "
@@ -24390,6 +24408,958 @@ import time
 
 
 
+# ===================== 🧨 PAQILDOQ BOT (petarda / salyut onlayn do'koni) =====================
+class PqInput(StatesGroup):
+    waiting = State()
+    photo = State()
+
+
+class PqOrder(StatesGroup):
+    address = State()
+    promo = State()
+    check = State()
+
+
+PQ_ORDER_STATUS = {"yangi": "🆕 Yangi", "tasdiq": "✅ Tasdiqlandi", "yetdi": "🚚 Yetkazildi", "bekor": "❌ Bekor qilindi"}
+
+PQ_ADMIN_ROWS = [
+    ["📊 Statistika", "📦 Buyurtmalar"],
+    ["🧨 Mahsulot qo'shish", "📋 Mahsulotlar"],
+    ["✏️ Narxni o'zgartirish", "🖼 Rasm qo'shish"],
+    ["🗑 Mahsulot o'chirish", "📉 Qoldiq (bor/tugagan)"],
+    ["🔥 Aksiya (chegirma)", "🏷 Kategoriyalar"],
+    ["💳 Karta raqami", "🚚 Yetkazish narxi"],
+    ["🔢 Miqdor variantlari", "🎟 Promo-kodlar"],
+    ["📢 Ommaviy xabar", "👥 Foydalanuvchilar"],
+    ["🚫 Bloklash", "✅ Blokdan chiqarish"],
+    ["🏆 Top mahsulotlar", "📝 Matnlar"],
+    ["📤 Eksport (CSV)", "🛠 Texnik tanaffus"],
+    ["📡 Majburiy obuna", "👮 Adminlar"],
+    ["◀️ Orqaga"],
+]
+PQ_ADMIN_TEXTS = {t for row in PQ_ADMIN_ROWS for t in row}
+PQ_NAV_TEXTS = {"🏠 Asosiy Menyu", "🔙 Orqaga", "🛒 Savatcha", "📦 Buyurtmalarim", "🏷 Narxlarni bilish", "ℹ️ Yordam",
+                "💳 Dastavka uchun to'lov", "✏️ Manzilni yozish", "🛠 Boshqaruv"}
+
+
+def setup_paqildoq_bot(dp: Dispatcher, token: str):
+    from aiogram.filters import StateFilter  # noqa: F401
+    info = data["bots"][token]
+    admin_id = info["admin_id"]
+    info["stats"].setdefault("orders", 0)
+    info["stats"].setdefault("revenue", 0)
+    info.setdefault("blocked_users", [])
+    info.setdefault("moderators", [])
+    info.setdefault("pq_products", {})
+    info.setdefault("pq_orders", {})
+    info.setdefault("pq_promos", {})
+    info.setdefault("pq_qty", [1, 2, 5, 10])
+    info.setdefault("pq_fee", 35000)
+    info.setdefault("pq_card", "")
+    info.setdefault("maintenance_mode", False)
+    info.setdefault("welcome_text", "Bu bot nimalar qila oladi?\n\nSalom botga xush kelibsiz 👋\nBu bot orqali paqildoq va salyutlarni zakaz qilishingiz mumkin ✅")
+    info.setdefault("menu_hint", "Pastdagi tugmalardan birini bosing 👇")
+    info.setdefault("pay_note", "Bu dastavka uchun to'lov, tovar uchun emas — tovar pulini yetkazib berilganda to'laysiz.")
+    if not info.get("pq_cats"):
+        info["pq_cats"] = {"c1": {"name": "🧨 PAQILDOQLAR", "unit": "blok"}, "c2": {"name": "🎆 SALYUTLAR", "unit": "ta"}}
+    info.setdefault("next_pq_order", 1)
+    setup_subscription_handlers(dp, token, admin_id)
+    setup_admin_management(dp, token)
+    setup_global_buttons_handler(dp, lambda m, s: pq_start(m))
+
+    carts = {}      # {uid: [ {pid,name,unit,qty,price} ]}
+    addrs = {}      # {uid: {"lat":..,"lon":..} | {"text":..}}
+    promos = {}     # {uid: code}
+
+    # ---------- yordamchilar ----------
+    def is_staff(uid):
+        return is_admin(info, uid) or uid in info.get("moderators", [])
+
+    def is_blocked(uid):
+        return uid in info.get("blocked_users", [])
+
+    def som(x):
+        return f"{int(x):,}".replace(",", " ")
+
+    def eff_price(p):
+        d = int(p.get("discount", 0) or 0)
+        return int(p["price"] * (100 - d) / 100) if d else int(p["price"])
+
+    def unit_of(p):
+        return (info["pq_cats"].get(p.get("cat")) or {}).get("unit", "ta")
+
+    def prod_line(p):
+        d = int(p.get("discount", 0) or 0)
+        price = f"<s>{som(p['price'])}</s> <b>{som(eff_price(p))}</b> so'm (-{d}%)" if d else f"<b>{som(p['price'])}</b> so'm"
+        return f"{p['name']} — {price} / {unit_of(p)}" + ("" if p.get("stock", True) else " ❌ tugagan")
+
+    def cart_total(uid):
+        base = sum(i["price"] * i["qty"] for i in carts.get(uid, []))
+        code = promos.get(uid)
+        pr = info["pq_promos"].get(code) if code else None
+        pct = pr["percent"] if pr and (pr.get("left") is None or pr["left"] > 0) else 0
+        return base, int(base * pct / 100), pct
+
+    def customer_kb(uid=None):
+        cats = [c["name"] for c in info["pq_cats"].values()]
+        rows = [cats[i:i + 2] for i in range(0, len(cats), 2)]
+        rows.append(["🏷 Narxlarni bilish", "🛒 Savatcha"])
+        rows.append(["📦 Buyurtmalarim", "ℹ️ Yordam"])
+        if uid and is_staff(uid):
+            rows.append(["🛠 Boshqaruv"])
+        return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in r] for r in rows], resize_keyboard=True)
+
+    def admin_kb():
+        return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in r] for r in PQ_ADMIN_ROWS] + get_global_button_rows()[1:], resize_keyboard=True)
+
+    def order_kb():
+        return ReplyKeyboardMarkup(keyboard=[
+            [KeyboardButton(text="📍 Manzil kiritish", request_location=True), KeyboardButton(text="✏️ Manzilni yozish")],
+            [KeyboardButton(text="💳 Dastavka uchun to'lov")],
+            [KeyboardButton(text="🛒 Savatcha"), KeyboardButton(text="🏠 Asosiy Menyu")],
+        ], resize_keyboard=True)
+
+    def prod_kb(cid):
+        names = [p["name"] for p in info["pq_products"].values() if p.get("cat") == cid and p.get("stock", True)]
+        rows = [names[i:i + 2] for i in range(0, len(names), 2)]
+        rows.append(["🔙 Orqaga", "🏠 Asosiy Menyu"])
+        return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in r] for r in rows], resize_keyboard=True)
+
+    def pick_kb(prefix, only=None):
+        items = [(pid, p) for pid, p in info["pq_products"].items() if only is None or only(p)]
+        rows = [[InlineKeyboardButton(text=f"{p['name']} — {som(eff_price(p))}", callback_data=f"{prefix}{pid}")] for pid, p in items[:60]]
+        return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+    def staff_ids():
+        return set(info.get("admin_ids", [admin_id])) | set(info.get("moderators", []))
+
+    async def gate(message) -> bool:
+        uid = message.from_user.id
+        if not await check_active(message, info, admin_id):
+            return False
+        if is_staff(uid):
+            return True
+        if is_blocked(uid):
+            await message.answer("🚫 Siz ushbu botdan foydalanish huquqidan mahrum qilingansiz.")
+            return False
+        if info.get("maintenance_mode"):
+            await message.answer("🛠 Hozir texnik tanaffus. Birozdan so'ng qayta urinib ko'ring.")
+            return False
+        return await require_subscription(message, info, admin_id)
+
+    async def ask(message, state, act, prompt, **extra):
+        await state.clear()
+        await state.set_state(PqInput.waiting)
+        await state.update_data(act=act, **extra)
+        await message.answer(prompt + "\n\n<i>Bekor qilish: /cancel</i>")
+
+    def num(text, lo=0, hi=10**9):
+        try:
+            v = int((text or "").strip().replace(" ", "").replace(",", ""))
+        except ValueError:
+            return None
+        return v if lo <= v <= hi else None
+
+    # ---------- /start va mijoz menyusi ----------
+    @dp.message(Command("start"))
+    async def pq_start(message: Message, state: FSMContext = None):
+        uid = message.from_user.id
+        if state:
+            await state.clear()
+        if uid not in info["users"]:
+            info["users"].append(uid)
+            save_data()
+        if not await gate(message):
+            return
+        if info.get("menu_hint"):
+            await message.answer(info["welcome_text"])
+            await message.answer(info["menu_hint"], reply_markup=customer_kb(uid))
+        else:
+            await message.answer(info["welcome_text"], reply_markup=customer_kb(uid))
+
+    @dp.message(Command("boshqaruv"))
+    @dp.message(F.text == "🛠 Boshqaruv")
+    async def pq_panel(message: Message, state: FSMContext):
+        if not is_staff(message.from_user.id):
+            return
+        await state.clear()
+        await message.answer("🧨 <b>Paqildoq bot — boshqaruv paneli</b>", reply_markup=admin_kb())
+
+    # Holat ichida menyu tugmasi bosilsa — jarayon bekor qilinadi va tugma ishlaydi
+    @dp.message(F.text.in_(PQ_ADMIN_TEXTS | PQ_NAV_TEXTS), ~StateFilter(None))
+    async def pq_leave_state(message: Message, state: FSMContext):
+        await state.clear()
+        raise SkipHandler()
+
+    @dp.message(F.text.in_({"🏠 Asosiy Menyu", "🔙 Orqaga"}))
+    async def pq_home(message: Message, state: FSMContext):
+        await state.clear()
+        if not await gate(message):
+            return
+        await message.answer("🏠 Asosiy menyu", reply_markup=customer_kb(message.from_user.id))
+
+    @dp.message(F.text == "ℹ️ Yordam")
+    async def pq_help(message: Message):
+        await message.answer(info.get("help_text") or "Savol va takliflar uchun admin bilan bog'laning.")
+
+    @dp.message(F.text == "🏷 Narxlarni bilish")
+    async def pq_prices(message: Message):
+        if not await gate(message):
+            return
+        out = []
+        for cid, c in info["pq_cats"].items():
+            ps = [p for p in info["pq_products"].values() if p.get("cat") == cid]
+            if ps:
+                out.append(f"<b>{c['name']}</b>\n" + "\n".join("• " + prod_line(p) for p in ps))
+        await message.answer("\n\n".join(out) or "Hozircha mahsulotlar yo'q.")
+
+    # Kategoriya / mahsulot nomi bosilganda
+    def _cat_by_text(t):
+        return next((cid for cid, c in info["pq_cats"].items() if c["name"] == t), None)
+
+    def _prod_by_text(t):
+        return next((pid for pid, p in info["pq_products"].items() if p["name"] == t), None)
+
+    async def pq_catalog_filter(message: Message, raw_state=None):
+        t = message.text or ""
+        return raw_state is None and bool(t) and (_cat_by_text(t) is not None or _prod_by_text(t) is not None)
+
+    @dp.message(pq_catalog_filter)
+    async def pq_catalog(message: Message):
+        if not await gate(message):
+            return
+        t = message.text
+        cid = _cat_by_text(t)
+        if cid:
+            if not any(p.get("cat") == cid and p.get("stock", True) for p in info["pq_products"].values()):
+                await message.answer("Bu bo'limda hozircha mahsulot yo'q.")
+                return
+            await message.answer("O'zingizga kerakli mahsulotni tanlang 👇", reply_markup=prod_kb(cid))
+            return
+        pid = _prod_by_text(t)
+        p = info["pq_products"][pid]
+        if not p.get("stock", True):
+            await message.answer("❌ Bu mahsulot hozir tugagan.")
+            return
+        u = unit_of(p)
+        cap = (f"<b>{p['name']}</b>\n💰 {prod_line(p).split(' — ', 1)[1]}" + (f"\n\n{p['desc']}" if p.get("desc") else "")
+               + f"\n\nNecha {u} kerak tanlang 👇")
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"{q} · {u}", callback_data=f"pqq_{pid}_{q}")] for q in info["pq_qty"]])
+        if p.get("photo"):
+            try:
+                await message.answer_photo(p["photo"], caption=cap, reply_markup=kb)
+                return
+            except Exception:
+                pass
+        await message.answer(cap, reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqq_"))
+    async def pq_qty(callback: CallbackQuery):
+        uid = callback.from_user.id
+        if is_blocked(uid):
+            await callback.answer("🚫", show_alert=True)
+            return
+        _, pid, q = callback.data.split("_")
+        p = info["pq_products"].get(pid)
+        if not p or not p.get("stock", True):
+            await callback.answer("❌ Mahsulot tugagan", show_alert=True)
+            return
+        cart = carts.setdefault(uid, [])
+        ex = next((i for i in cart if i["pid"] == pid), None)
+        if ex:
+            ex["qty"] += int(q)
+            ex["price"] = eff_price(p)
+        else:
+            cart.append({"pid": pid, "name": p["name"], "unit": unit_of(p), "qty": int(q), "price": eff_price(p)})
+        await callback.answer("✅ Qo'shildi")
+        base, disc, pct = cart_total(uid)
+        await callback.message.answer(
+            "Yaxshi zakazingiz qabul qilindi ✅\n\n"
+            f"🛒 Savatchada: {len(cart)} xil mahsulot — <b>{som(base - disc)} so'm</b>\n\n"
+            "Endi pastdagi <b>(📍 manzil)</b> tugmasi orqali o'z manzilingizni kiriting ✅\n"
+            "Yana mahsulot qo'shish uchun «🏠 Asosiy Menyu» ni bosing.",
+            reply_markup=order_kb())
+
+    @dp.message(F.text == "🛒 Savatcha")
+    async def pq_cart(message: Message):
+        if not await gate(message):
+            return
+        uid = message.from_user.id
+        cart = carts.get(uid, [])
+        if not cart:
+            await message.answer("🛒 Savatcha bo'sh.")
+            return
+        base, disc, pct = cart_total(uid)
+        lines = [f"• {i['name']} × {i['qty']} {i['unit']} = {som(i['price'] * i['qty'])}" for i in cart]
+        txt = "🛒 <b>Savatcha</b>\n\n" + "\n".join(lines) + f"\n\n💰 Jami: <b>{som(base)}</b> so'm"
+        if disc:
+            txt += f"\n🎟 Promo (-{pct}%): -{som(disc)}\n✅ To'lanadigan: <b>{som(base - disc)}</b> so'm"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎟 Promo-kod", callback_data="pq_promo"),
+                                                    InlineKeyboardButton(text="🗑 Tozalash", callback_data="pq_clear")]])
+        await message.answer(txt, reply_markup=kb)
+
+    @dp.callback_query(F.data == "pq_clear")
+    async def pq_clear(callback: CallbackQuery):
+        carts.pop(callback.from_user.id, None)
+        promos.pop(callback.from_user.id, None)
+        await callback.message.answer("🗑 Savatcha tozalandi.", reply_markup=customer_kb(callback.from_user.id))
+        await callback.answer()
+
+    @dp.callback_query(F.data == "pq_promo")
+    async def pq_promo_ask(callback: CallbackQuery, state: FSMContext):
+        await state.set_state(PqOrder.promo)
+        await callback.message.answer("🎟 Promo-kodni yozing:")
+        await callback.answer()
+
+    @dp.message(PqOrder.promo)
+    async def pq_promo_save(message: Message, state: FSMContext):
+        code = (message.text or "").strip().upper()
+        pr = info["pq_promos"].get(code)
+        await state.clear()
+        if not pr or (pr.get("left") is not None and pr["left"] <= 0):
+            await message.answer("❌ Bunday promo-kod yo'q yoki muddati tugagan.")
+            return
+        promos[message.from_user.id] = code
+        await message.answer(f"✅ Promo-kod qabul qilindi: -{pr['percent']}%")
+
+    # ---------- manzil ----------
+    @dp.message(F.location)
+    async def pq_location(message: Message, state: FSMContext):
+        uid = message.from_user.id
+        if not carts.get(uid):
+            await message.answer("Avval mahsulot tanlang 👇", reply_markup=customer_kb(uid))
+            return
+        addrs[uid] = {"lat": message.location.latitude, "lon": message.location.longitude}
+        await state.clear()
+        await message.answer("✅ Manzil qabul qilindi.\nEndi «💳 Dastavka uchun to'lov» tugmasini bosing 👇", reply_markup=order_kb())
+
+    @dp.message(F.text == "✏️ Manzilni yozish")
+    async def pq_addr_ask(message: Message, state: FSMContext):
+        if not await gate(message):
+            return
+        await state.set_state(PqOrder.address)
+        await message.answer("📝 Manzilingizni matn bilan yozing (tuman, ko'cha, uy, mo'ljal):")
+
+    @dp.message(PqOrder.address)
+    async def pq_addr_save(message: Message, state: FSMContext):
+        addrs[message.from_user.id] = {"text": (message.text or "").strip()[:300]}
+        await state.clear()
+        await message.answer("✅ Manzil qabul qilindi.\nEndi «💳 Dastavka uchun to'lov» tugmasini bosing 👇", reply_markup=order_kb())
+
+    # ---------- to'lov va buyurtma ----------
+    @dp.message(F.text == "💳 Dastavka uchun to'lov")
+    async def pq_pay(message: Message, state: FSMContext):
+        if not await gate(message):
+            return
+        uid = message.from_user.id
+        if not carts.get(uid):
+            await message.answer("🛒 Avval mahsulot tanlang 👇", reply_markup=customer_kb(uid))
+            return
+        if uid not in addrs:
+            await message.answer("📍 Avval manzilingizni kiriting (pastdagi tugma orqali).", reply_markup=order_kb())
+            return
+        fee = int(info["pq_fee"])
+        if not info["pq_card"]:
+            await finalize_order(message.bot, uid, message.from_user, None)
+            await message.answer("✅ Buyurtmangiz qabul qilindi! Tez orada siz bilan bog'lanamiz.", reply_markup=customer_kb(uid))
+            return
+        await message.answer(
+            f"💳 <b>Dastavka uchun to'lov</b>\n\n{info['pq_card']}\n\n"
+            f"🚚 Dastavka narxi: <b>{som(fee)} so'm</b>\n"
+            + (f"<i>{info['pay_note']}</i>" if info.get("pay_note") else ""),
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Dastavka uchun to'lov qildim", callback_data="pq_paid")]]))
+
+    @dp.callback_query(F.data == "pq_paid")
+    async def pq_paid(callback: CallbackQuery, state: FSMContext):
+        await state.set_state(PqOrder.check)
+        await callback.message.answer("🧾 To'lov chekining rasmini (skrinshot) yuboring:")
+        await callback.answer()
+
+    @dp.message(PqOrder.check, F.photo)
+    async def pq_check_photo(message: Message, state: FSMContext):
+        uid = message.from_user.id
+        if not carts.get(uid):
+            await state.clear()
+            await message.answer("🛒 Savatcha bo'sh.", reply_markup=customer_kb(uid))
+            return
+        await finalize_order(message.bot, uid, message.from_user, message.photo[-1].file_id)
+        await state.clear()
+        await message.answer("✅ Chekingiz yuborildi! Buyurtmangiz tekshirilgach, tasdiqlanadi.", reply_markup=customer_kb(uid))
+
+    @dp.message(PqOrder.check)
+    async def pq_check_other(message: Message):
+        await message.answer("🧾 Iltimos, chek rasmini yuboring.")
+
+    async def finalize_order(bot, uid, user, check_file):
+        base, disc, pct = cart_total(uid)
+        cart = carts.pop(uid, [])
+        code = promos.pop(uid, None)
+        if code and pct and info["pq_promos"].get(code, {}).get("left") is not None:
+            info["pq_promos"][code]["left"] -= 1
+        oid = str(info["next_pq_order"])
+        info["next_pq_order"] += 1
+        uname = f"@{user.username}" if user.username else user.full_name
+        info["user_usernames"] = info.get("user_usernames", {})
+        info["user_usernames"][str(uid)] = uname
+        o = {"id": oid, "uid": uid, "name": uname, "items": cart, "total": base - disc, "disc": disc, "fee": int(info["pq_fee"]),
+             "addr": addrs.get(uid, {}), "check": check_file, "status": "yangi", "ts": datetime.now().isoformat(timespec="seconds")}
+        info["pq_orders"][oid] = o
+        info["stats"]["orders"] = info["stats"].get("orders", 0) + 1
+        save_data()
+        txt = order_text(o)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"pqo_ok_{oid}"),
+                                                    InlineKeyboardButton(text="❌ Bekor", callback_data=f"pqo_no_{oid}")]])
+        for sid in staff_ids():
+            try:
+                if check_file:
+                    await bot.send_photo(sid, check_file, caption=txt, reply_markup=kb)
+                else:
+                    await bot.send_message(sid, txt, reply_markup=kb)
+                a = o["addr"]
+                if "lat" in a:
+                    await bot.send_location(sid, a["lat"], a["lon"])
+            except Exception as e:
+                logging.info(f"Paqildoq: xodimga yuborilmadi {sid}: {e}")
+
+    def order_text(o):
+        items = "\n".join(f"• {i['name']} × {i['qty']} {i['unit']} = {som(i['price'] * i['qty'])}" for i in o["items"])
+        a = o.get("addr") or {}
+        addr = a.get("text") or ("📍 lokatsiya yuborilgan" if "lat" in a else "—")
+        return (f"🧾 <b>Buyurtma #{o['id']}</b> — {PQ_ORDER_STATUS.get(o['status'], o['status'])}\n"
+                f"👤 {html_escape(o['name'])} (<code>{o['uid']}</code>)\n\n{items}\n\n"
+                f"💰 Tovar: <b>{som(o['total'])}</b> so'm" + (f" (promo -{som(o['disc'])})" if o.get('disc') else "") +
+                f"\n🚚 Dastavka: {som(o['fee'])} so'm\n🏠 Manzil: {html_escape(addr)}\n🕒 {o['ts']}")
+
+    @dp.callback_query(F.data.startswith("pqo_"))
+    async def pq_order_action(callback: CallbackQuery):
+        if not is_staff(callback.from_user.id):
+            return
+        _, act, oid = callback.data.split("_", 2)
+        o = info["pq_orders"].get(oid)
+        if not o:
+            await callback.answer("Topilmadi", show_alert=True)
+            return
+        new = {"ok": "tasdiq", "done": "yetdi", "no": "bekor"}.get(act)
+        if not new or o["status"] == new:
+            await callback.answer()
+            return
+        if o["status"] == "yetdi":
+            await callback.answer("Bu buyurtma allaqachon yetkazilgan.", show_alert=True)
+            return
+        o["status"] = new
+        if new == "yetdi":
+            info["stats"]["revenue"] = info["stats"].get("revenue", 0) + o["total"]
+            for i in o["items"]:
+                if i["pid"] in info["pq_products"]:
+                    info["pq_products"][i["pid"]]["sold"] = info["pq_products"][i["pid"]].get("sold", 0) + i["qty"]
+        save_data()
+        msg = {"tasdiq": "✅ Buyurtmangiz tasdiqlandi, tez orada yetkaziladi.",
+               "yetdi": "🚚 Buyurtmangiz yetkazildi. Xaridingiz uchun rahmat!",
+               "bekor": "❌ Buyurtmangiz bekor qilindi. Savollar bo'lsa admin bilan bog'laning."}[new]
+        try:
+            await callback.bot.send_message(o["uid"], f"#{oid}: {msg}")
+        except Exception:
+            pass
+        nxt = []
+        if new == "tasdiq":
+            nxt = [[InlineKeyboardButton(text="🚚 Yetkazildi", callback_data=f"pqo_done_{oid}"),
+                    InlineKeyboardButton(text="❌ Bekor", callback_data=f"pqo_no_{oid}")]]
+        try:
+            if callback.message.photo:
+                await callback.message.edit_caption(caption=order_text(o), reply_markup=InlineKeyboardMarkup(inline_keyboard=nxt))
+            else:
+                await callback.message.edit_text(order_text(o), reply_markup=InlineKeyboardMarkup(inline_keyboard=nxt))
+        except Exception:
+            pass
+        await callback.answer("Saqlandi")
+
+    @dp.message(F.text == "📦 Buyurtmalarim")
+    async def pq_my_orders(message: Message):
+        if not await gate(message):
+            return
+        mine = [o for o in info["pq_orders"].values() if o["uid"] == message.from_user.id][-10:]
+        if not mine:
+            await message.answer("Sizda hali buyurtma yo'q.")
+            return
+        await message.answer("📦 <b>Buyurtmalaringiz</b>\n\n" + "\n\n".join(
+            f"#{o['id']} — {PQ_ORDER_STATUS.get(o['status'])}\n" + ", ".join(f"{i['name']}×{i['qty']}" for i in o["items"]) + f"\n💰 {som(o['total'])} so'm"
+            for o in mine))
+
+    # ================= ADMIN: 20+ funksiya =================
+    def adm(fn):
+        return fn
+
+    @dp.message(F.text == "📊 Statistika")
+    async def pq_stats(message: Message):
+        if not is_staff(message.from_user.id):
+            return
+        od = info["pq_orders"].values()
+        cnt = lambda s: sum(1 for o in od if o["status"] == s)
+        await message.answer(
+            "📊 <b>Statistika</b>\n\n"
+            f"👥 Foydalanuvchilar: {len(info['users'])}\n"
+            f"🧨 Mahsulotlar: {len(info['pq_products'])}\n\n"
+            f"🧾 Jami buyurtmalar: {len(info['pq_orders'])}\n"
+            f"🆕 Yangi: {cnt('yangi')}\n✅ Tasdiqlangan: {cnt('tasdiq')}\n🚚 Yetkazilgan: {cnt('yetdi')}\n❌ Bekor: {cnt('bekor')}\n\n"
+            f"💰 Yetkazilgan tovar summasi: <b>{som(info['stats'].get('revenue', 0))}</b> so'm")
+
+    @dp.message(F.text == "📦 Buyurtmalar")
+    async def pq_orders_menu(message: Message):
+        if not is_staff(message.from_user.id):
+            return
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🆕 Yangi", callback_data="pqol_yangi"), InlineKeyboardButton(text="✅ Tasdiqlangan", callback_data="pqol_tasdiq")],
+            [InlineKeyboardButton(text="🚚 Yetkazilgan", callback_data="pqol_yetdi"), InlineKeyboardButton(text="❌ Bekor", callback_data="pqol_bekor")]])
+        await message.answer("📦 Qaysi buyurtmalarni ko'rasiz?", reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqol_"))
+    async def pq_orders_list(callback: CallbackQuery):
+        if not is_staff(callback.from_user.id):
+            return
+        st = callback.data.split("_", 1)[1]
+        lst = [o for o in info["pq_orders"].values() if o["status"] == st][-10:]
+        await callback.answer()
+        if not lst:
+            await callback.message.answer("Bu bo'limda buyurtma yo'q.")
+            return
+        for o in lst:
+            kb = None
+            if st == "yangi":
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"pqo_ok_{o['id']}"),
+                                                            InlineKeyboardButton(text="❌ Bekor", callback_data=f"pqo_no_{o['id']}")]])
+            elif st == "tasdiq":
+                kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🚚 Yetkazildi", callback_data=f"pqo_done_{o['id']}"),
+                                                            InlineKeyboardButton(text="❌ Bekor", callback_data=f"pqo_no_{o['id']}")]])
+            await callback.message.answer(order_text(o), reply_markup=kb)
+
+    @dp.message(F.text == "🧨 Mahsulot qo'shish")
+    async def pq_add(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "add_name", "🧨 Yangi mahsulot nomini yozing (masalan: Mikki):")
+
+    @dp.message(F.text == "📋 Mahsulotlar")
+    async def pq_list(message: Message):
+        if not is_staff(message.from_user.id):
+            return
+        out = []
+        for cid, c in info["pq_cats"].items():
+            ps = [p for p in info["pq_products"].values() if p.get("cat") == cid]
+            out.append(f"<b>{c['name']}</b> ({c['unit']})\n" + ("\n".join("• " + prod_line(p) for p in ps) or "— bo'sh —"))
+        await message.answer("\n\n".join(out))
+
+    @dp.message(F.text == "✏️ Narxni o'zgartirish")
+    async def pq_price_pick(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        kb = pick_kb("pqpr_")
+        await message.answer("Qaysi mahsulot narxini o'zgartirasiz?" if kb else "Mahsulot yo'q.", reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqpr_"))
+    async def pq_price_ask(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        pid = callback.data.split("_", 1)[1]
+        await callback.answer()
+        await ask(callback.message, state, "price", f"Yangi narxni yozing (so'm, 1 {unit_of(info['pq_products'][pid])} uchun):", pid=pid)
+
+    @dp.message(F.text == "🖼 Rasm qo'shish")
+    async def pq_photo_pick(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        kb = pick_kb("pqph_")
+        await message.answer("Qaysi mahsulotga rasm qo'shasiz?" if kb else "Mahsulot yo'q.", reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqph_"))
+    async def pq_photo_ask(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        await state.clear()
+        await state.set_state(PqInput.photo)
+        await state.update_data(pid=callback.data.split("_", 1)[1])
+        await callback.message.answer("🖼 Mahsulot rasmini yuboring:")
+        await callback.answer()
+
+    @dp.message(PqInput.photo, F.photo)
+    async def pq_photo_save(message: Message, state: FSMContext):
+        pid = (await state.get_data()).get("pid")
+        if pid in info["pq_products"]:
+            info["pq_products"][pid]["photo"] = message.photo[-1].file_id
+            save_data()
+            await message.answer("✅ Rasm saqlandi.", reply_markup=admin_kb())
+        await state.clear()
+
+    @dp.message(F.text == "🗑 Mahsulot o'chirish")
+    async def pq_del_pick(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        kb = pick_kb("pqdl_")
+        await message.answer("O'chiriladigan mahsulotni tanlang:" if kb else "Mahsulot yo'q.", reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqdl_"))
+    async def pq_del_do(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            return
+        p = info["pq_products"].pop(callback.data.split("_", 1)[1], None)
+        save_data()
+        await callback.message.answer(f"🗑 O'chirildi: {p['name']}" if p else "Topilmadi")
+        await callback.answer()
+
+    @dp.message(F.text == "📉 Qoldiq (bor/tugagan)")
+    async def pq_stock_pick(message: Message):
+        if not is_staff(message.from_user.id):
+            return
+        rows = [[InlineKeyboardButton(text=("✅ " if p.get("stock", True) else "❌ ") + p["name"], callback_data=f"pqst_{pid}")]
+                for pid, p in list(info["pq_products"].items())[:60]]
+        await message.answer("Bosib «bor/tugagan» holatini almashtiring:" if rows else "Mahsulot yo'q.",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows) if rows else None)
+
+    @dp.callback_query(F.data.startswith("pqst_"))
+    async def pq_stock_toggle(callback: CallbackQuery):
+        if not is_staff(callback.from_user.id):
+            return
+        p = info["pq_products"].get(callback.data.split("_", 1)[1])
+        if p:
+            p["stock"] = not p.get("stock", True)
+            save_data()
+        rows = [[InlineKeyboardButton(text=("✅ " if q.get("stock", True) else "❌ ") + q["name"], callback_data=f"pqst_{pid}")]
+                for pid, q in list(info["pq_products"].items())[:60]]
+        try:
+            await callback.message.edit_reply_markup(reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        except Exception:
+            pass
+        await callback.answer("Saqlandi")
+
+    @dp.message(F.text == "🔥 Aksiya (chegirma)")
+    async def pq_disc_pick(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        kb = pick_kb("pqdc_")
+        await message.answer("Qaysi mahsulotga aksiya (chegirma foizi) qo'yasiz?" if kb else "Mahsulot yo'q.", reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqdc_"))
+    async def pq_disc_ask(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        await callback.answer()
+        await ask(callback.message, state, "disc", "Chegirma foizini yozing (0–90). 0 — aksiyani olib tashlash:", pid=callback.data.split("_", 1)[1])
+
+    @dp.message(F.text == "🏷 Kategoriyalar")
+    async def pq_cats(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        rows = [[InlineKeyboardButton(text=f"🗑 {c['name']} ({c['unit']})", callback_data=f"pqcd_{cid}")] for cid, c in info["pq_cats"].items()]
+        rows.append([InlineKeyboardButton(text="➕ Kategoriya qo'shish", callback_data="pqc_add")])
+        await message.answer("🏷 <b>Kategoriyalar</b> (o'chirish uchun bosing):", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    @dp.callback_query(F.data == "pqc_add")
+    async def pq_cat_add(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        await callback.answer()
+        await ask(callback.message, state, "cat_name", "Kategoriya nomini yozing (masalan: 🎇 FONTANLAR):")
+
+    @dp.callback_query(F.data.startswith("pqcd_"))
+    async def pq_cat_del(callback: CallbackQuery):
+        if not is_admin(info, callback.from_user.id):
+            return
+        cid = callback.data.split("_", 1)[1]
+        if any(p.get("cat") == cid for p in info["pq_products"].values()):
+            await callback.answer("Avval bu kategoriyadagi mahsulotlarni o'chiring.", show_alert=True)
+            return
+        info["pq_cats"].pop(cid, None)
+        save_data()
+        await callback.message.answer("🗑 Kategoriya o'chirildi.")
+        await callback.answer()
+
+    @dp.callback_query(F.data.startswith("pqcu_"))
+    async def pq_cat_unit(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        unit = callback.data.split("_", 1)[1]
+        name = (await state.get_data()).get("cat_name")
+        await state.clear()
+        if name:
+            info["pq_cats"][uuid.uuid4().hex[:6]] = {"name": name, "unit": unit}
+            save_data()
+            await callback.message.answer(f"✅ Kategoriya qo'shildi: {name} ({unit})")
+        await callback.answer()
+
+    @dp.callback_query(F.data.startswith("pqad_"))
+    async def pq_add_cat_pick(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        d = await state.get_data()
+        cid = callback.data.split("_", 1)[1]
+        if d.get("act") != "add_cat" or cid not in info["pq_cats"]:
+            await callback.answer()
+            return
+        pid = uuid.uuid4().hex[:8]
+        info["pq_products"][pid] = {"name": d["name"], "price": d["price"], "cat": cid, "stock": True, "discount": 0, "sold": 0}
+        save_data()
+        await state.clear()
+        await callback.message.answer(f"✅ Mahsulot qo'shildi: {d['name']} — {som(d['price'])} so'm.\nRasm qo'shish uchun «🖼 Rasm qo'shish» ni bosing.")
+        await callback.answer()
+
+    @dp.message(F.text == "💳 Karta raqami")
+    async def pq_card(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "card", "Dastavka to'lovi uchun karta ma'lumotini yozing (masalan:\n💳 Karta Humo\n9860 1606 0222 2012\nAbduvoris T.)\n\nHozirgi:\n" + (info["pq_card"] or "—") + "\n\nO'chirish uchun «-» yozing.")
+
+    @dp.message(F.text == "🚚 Yetkazish narxi")
+    async def pq_fee(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "fee", f"Dastavka narxini yozing (so'm). Hozirgi: {som(info['pq_fee'])}")
+
+    @dp.message(F.text == "🔢 Miqdor variantlari")
+    async def pq_qty_cfg(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "qty", f"Miqdor tugmalarini vergul bilan yozing (masalan: 1,2,5,10). Hozirgi: {', '.join(map(str, info['pq_qty']))}")
+
+    @dp.message(F.text == "🎟 Promo-kodlar")
+    async def pq_promos_menu(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        lst = "\n".join(f"• <code>{c}</code> — -{p['percent']}%" + (f", qoldi {p['left']}" if p.get("left") is not None else "") for c, p in info["pq_promos"].items()) or "— yo'q —"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="➕ Qo'shish", callback_data="pqpm_add"),
+                                                    InlineKeyboardButton(text="🗑 O'chirish", callback_data="pqpm_del")]])
+        await message.answer("🎟 <b>Promo-kodlar</b>\n\n" + lst, reply_markup=kb)
+
+    @dp.callback_query(F.data == "pqpm_add")
+    async def pq_promo_add(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        await callback.answer()
+        await ask(callback.message, state, "promo", "Promo-kod, foiz va (ixtiyoriy) necha marta ishlatilishini yozing.\nMasalan: <code>YANGI 10 50</code>")
+
+    @dp.callback_query(F.data == "pqpm_del")
+    async def pq_promo_del(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        await callback.answer()
+        await ask(callback.message, state, "promo_del", "O'chiriladigan promo-kodni yozing:")
+
+    @dp.message(F.text == "📢 Ommaviy xabar")
+    async def pq_bc(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "bc", f"📢 Barcha {len(info['users'])} ta foydalanuvchiga yuboriladigan xabar matnini yozing:")
+
+    @dp.callback_query(F.data == "pq_bc_go")
+    async def pq_bc_go(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        text = (await state.get_data()).get("text")
+        await state.clear()
+        await callback.answer()
+        if not text:
+            return
+        await callback.message.answer("⏳ Yuborilmoqda...")
+        ok = bad = 0
+        for u in list(info["users"]):
+            try:
+                await callback.bot.send_message(u, text)
+                ok += 1
+            except Exception:
+                bad += 1
+            await asyncio.sleep(0.05)
+        await callback.message.answer(f"✅ Yuborildi: {ok}\n❌ Yuborilmadi: {bad}")
+
+    @dp.message(F.text == "👥 Foydalanuvchilar")
+    async def pq_users(message: Message):
+        if not is_staff(message.from_user.id):
+            return
+        buyers = {}
+        for o in info["pq_orders"].values():
+            buyers[o["uid"]] = buyers.get(o["uid"], 0) + 1
+        await message.answer(f"👥 Jami: {len(info['users'])}\n🛍 Buyurtma bergan: {len(buyers)}\n🚫 Bloklangan: {len(info['blocked_users'])}")
+
+    @dp.message(F.text == "🚫 Bloklash")
+    async def pq_block(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "block", "Bloklanadigan foydalanuvchi ID raqamini yozing:")
+
+    @dp.message(F.text == "✅ Blokdan chiqarish")
+    async def pq_unblock(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "unblock", "Blokdan chiqariladigan foydalanuvchi ID raqamini yozing:")
+
+    @dp.message(F.text == "🏆 Top mahsulotlar")
+    async def pq_top(message: Message):
+        if not is_staff(message.from_user.id):
+            return
+        top = sorted(info["pq_products"].values(), key=lambda p: p.get("sold", 0), reverse=True)[:10]
+        await message.answer("🏆 <b>Eng ko'p sotilganlar</b>\n\n" + ("\n".join(f"{n}. {p['name']} — {p.get('sold', 0)} {unit_of(p)}" for n, p in enumerate(top, 1)) or "Hali sotuv yo'q."))
+
+    PQ_TEXTS = {
+        "welcome_text": ("👋 /start matni", "Botga /start bosilganda chiqadigan asosiy matn"),
+        "menu_hint": ("🔽 Menyu eslatmasi", "/start dan keyin tugmalar bilan birga chiqadigan qisqa matn. «-» — o'chirish"),
+        "help_text": ("ℹ️ Yordam matni", "«ℹ️ Yordam» tugmasi bosilganda chiqadigan matn"),
+        "pay_note": ("💳 To'lov izohi", "Dastavka to'lovi oynasidagi izoh. «-» — o'chirish"),
+    }
+
+    @dp.message(F.text.in_({"📝 Matnlar", "📝 Salomlashuv matni"}))
+    async def pq_texts(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=n, callback_data=f"pqtx_{k}")] for k, (n, _) in PQ_TEXTS.items()])
+        await message.answer("📝 <b>Matnlar</b>\n\nQaysi matnni o'zgartirasiz?", reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqtx_"))
+    async def pq_text_pick(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        key = callback.data.split("_", 1)[1]
+        if key not in PQ_TEXTS:
+            return
+        await callback.answer()
+        cur = info.get(key) or "—"
+        await ask(callback.message, state, "text", f"<b>{PQ_TEXTS[key][0]}</b>\n{PQ_TEXTS[key][1]}.\n\nHozirgi matn:\n{cur}\n\nYangi matnni yozing:", key=key)
+
+    @dp.message(F.text == "📤 Eksport (CSV)")
+    async def pq_export(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        import csv as _csv
+        from io import StringIO
+        buf = StringIO()
+        w = _csv.writer(buf)
+        w.writerow(["id", "sana", "mijoz_id", "mijoz", "holat", "mahsulotlar", "tovar_summasi", "chegirma", "dastavka", "manzil"])
+        for o in info["pq_orders"].values():
+            a = o.get("addr") or {}
+            w.writerow([o["id"], o["ts"], o["uid"], o["name"], o["status"], "; ".join(f"{i['name']}x{i['qty']}" for i in o["items"]),
+                        o["total"], o.get("disc", 0), o["fee"], a.get("text") or (f"{a.get('lat')},{a.get('lon')}" if "lat" in a else "")])
+        await message.answer_document(BufferedInputFile(buf.getvalue().encode("utf-8-sig"), filename="buyurtmalar.csv"), caption="📤 Buyurtmalar eksporti")
+
+    @dp.message(F.text == "🛠 Texnik tanaffus")
+    async def pq_maint(message: Message):
+        if not is_admin(info, message.from_user.id):
+            return
+        info["maintenance_mode"] = not info.get("maintenance_mode", False)
+        save_data()
+        await message.answer("🛠 Texnik tanaffus: " + ("✅ YOQILDI (mijozlar buyurtma bera olmaydi)" if info["maintenance_mode"] else "❌ o'chirildi"))
+
+    # ---------- Umumiy kiritish (admin) ----------
+    @dp.message(PqInput.waiting)
+    async def pq_input(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        d = await state.get_data()
+        act = d.get("act")
+        t = (message.text or "").strip()
+        if act == "add_name":
+            await state.update_data(act="add_price", name=t[:60])
+            await message.answer("💰 Narxini yozing (so'm, bitta blok/dona uchun):")
+        elif act == "add_price":
+            v = num(t, 1)
+            if v is None:
+                await message.answer("❌ Musbat raqam yozing.")
+                return
+            await state.update_data(act="add_cat", price=v)
+            rows = [[InlineKeyboardButton(text=c["name"], callback_data=f"pqad_{cid}")] for cid, c in info["pq_cats"].items()]
+            await message.answer("🏷 Qaysi kategoriyaga qo'shamiz?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+        elif act == "price":
+            v = num(t, 1)
+            if v is None or d.get("pid") not in info["pq_products"]:
+                await message.answer("❌ Musbat raqam yozing.")
+                return
+            info["pq_products"][d["pid"]]["price"] = v
+            save_data()
+            await state.clear()
+            await message.answer(f"✅ Yangi narx: {som(v)} so'm")
+        elif act == "disc":
+            v = num(t, 0, 90)
+            if v is None or d.get("pid") not in info["pq_products"]:
+                await message.answer("❌ 0 dan 90 gacha raqam yozing.")
+                return
+            info["pq_products"][d["pid"]]["discount"] = v
+            save_data()
+            await state.clear()
+            await message.answer(f"✅ Aksiya: -{v}%" if v else "✅ Aksiya olib tashlandi.")
+        elif act == "cat_name":
+            await state.update_data(act="cat_unit", cat_name=t[:40])
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=u, callback_data=f"pqcu_{u}") for u in ("blok", "ta", "quti", "dona")]])
+            await message.answer("Birligi qaysi?", reply_markup=kb)
+        elif act == "card":
+            info["pq_card"] = "" if t == "-" else t
+            save_data()
+            await state.clear()
+            await message.answer("✅ Saqlandi." if t != "-" else "✅ Karta o'chirildi (buyurtma to'lovsiz qabul qilinadi).")
+        elif act == "fee":
+            v = num(t, 0)
+            if v is None:
+                await message.answer("❌ Raqam yozing.")
+                return
+            info["pq_fee"] = v
+            save_data()
+            await state.clear()
+            await message.answer(f"✅ Dastavka narxi: {som(v)} so'm")
+        elif act == "qty":
+            try:
+                lst = sorted({int(x) for x in t.replace(" ", "").split(",") if x and int(x) > 0})[:8]
+            except ValueError:
+                lst = []
+            if not lst:
+                await message.answer("❌ Masalan: 1,2,5,10")
+                return
+            info["pq_qty"] = lst
+            save_data()
+            await state.clear()
+            await message.answer("✅ Saqlandi: " + ", ".join(map(str, lst)))
+        elif act == "promo":
+            parts = t.split()
+            pct = num(parts[1], 1, 90) if len(parts) > 1 else None
+            left = num(parts[2], 1) if len(parts) > 2 else None
+            if not parts or pct is None:
+                await message.answer("❌ Format: KOD FOIZ [SONI] — masalan: YANGI 10 50")
+                return
+            info["pq_promos"][parts[0].upper()] = {"percent": pct, "left": left}
+            save_data()
+            await state.clear()
+            await message.answer(f"✅ Promo-kod qo'shildi: {parts[0].upper()} (-{pct}%)")
+        elif act == "promo_del":
+            ok = info["pq_promos"].pop(t.upper(), None)
+            save_data()
+            await state.clear()
+            await message.answer("🗑 O'chirildi." if ok else "Topilmadi.")
+        elif act == "bc":
+            await state.update_data(act="bc_wait", text=message.html_text or t)
+            kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Yuborish", callback_data="pq_bc_go")]])
+            await message.answer("Xabar tayyor. Yuborilsinmi? (Bekor qilish: /cancel)", reply_markup=kb)
+        elif act in ("block", "unblock"):
+            v = num(t, 1)
+            if v is None:
+                await message.answer("❌ Faqat ID raqam yozing.")
+                return
+            lst = info["blocked_users"]
+            if act == "block" and v not in lst:
+                lst.append(v)
+            if act == "unblock" and v in lst:
+                lst.remove(v)
+            save_data()
+            await state.clear()
+            await message.answer("✅ Bajarildi.")
+        elif act == "text":
+            key = d.get("key")
+            if key not in PQ_TEXTS:
+                await state.clear()
+                return
+            info[key] = "" if (t == "-" and key in ("menu_hint", "pay_note")) else (message.html_text or t)
+            save_data()
+            await state.clear()
+            await message.answer("✅ Matn saqlandi. /start bosib ko'ring.")
+        else:
+            await state.clear()
+
+
+# ===================== /PAQILDOQ BOT =====================
+
+
 SETUP_FUNCTIONS = {
     "city": setup_city_bot,
     "download": setup_download_bot,
@@ -24398,6 +25368,7 @@ SETUP_FUNCTIONS = {
     "openbudget": setup_openbudget_bot,
     "kino_pro": setup_kino_bot,
     "shop": setup_shop_bot,
+    "paqildoq": setup_paqildoq_bot,
     "ai": setup_ai_bot,
     "money": setup_money_bot,
     "translate": setup_translate_bot,
@@ -29366,7 +30337,7 @@ class BotMetricsMiddleware(BaseMiddleware):
         return result
 
 
-_BOT_EMOJI = {"city": "🏙", "subs": "💳", "download": "📥", "openbudget": "🗳", "kino_pro": "🎬", "shop": "🛍", "ai": "🤖", "taxi": "🚕", "nakrutka": "🚀"}
+_BOT_EMOJI = {"city": "🏙", "subs": "💳", "download": "📥", "openbudget": "🗳", "kino_pro": "🎬", "shop": "🛍", "paqildoq": "🧨", "ai": "🤖", "taxi": "🚕", "nakrutka": "🚀"}
 _creator_username_cache = {"v": ""}
 
 
