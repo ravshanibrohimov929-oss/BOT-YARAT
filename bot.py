@@ -24411,13 +24411,13 @@ import time
 # ===================== 🧨 PAQILDOQ BOT (petarda / salyut onlayn do'koni) =====================
 class PqInput(StatesGroup):
     waiting = State()
-    photo = State()
 
 
 class PqOrder(StatesGroup):
     address = State()
     promo = State()
     topup = State()
+    check = State()
 
 
 PQ_ORDER_STATUS = {"yangi": "🆕 Yangi", "tasdiq": "✅ Tasdiqlandi", "yetdi": "🚚 Yetkazildi", "bekor": "❌ Bekor qilindi"}
@@ -24425,7 +24425,7 @@ PQ_ORDER_STATUS = {"yangi": "🆕 Yangi", "tasdiq": "✅ Tasdiqlandi", "yetdi": 
 PQ_ADMIN_ROWS = [
     ["📊 Statistika", "📦 Buyurtmalar"],
     ["🧨 Mahsulot qo'shish", "📋 Mahsulotlar"],
-    ["✏️ Narxni o'zgartirish", "🖼 Rasm qo'shish"],
+    ["✏️ Narxni o'zgartirish", "📝 Mahsulot tavsifi"],
     ["🗑 Mahsulot o'chirish", "📉 Qoldiq (bor/tugagan)"],
     ["🔥 Aksiya (chegirma)", "🏷 Kategoriyalar"],
     ["💳 Karta raqami", "🚚 Yetkazish narxi"],
@@ -24656,12 +24656,6 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         cap = (f"<b>{p['name']}</b>\n💰 {prod_line(p).split(' — ', 1)[1]}" + (f"\n\n{p['desc']}" if p.get("desc") else "")
                + f"\n\nNecha {u} kerak tanlang 👇")
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"{q} · {u}", callback_data=f"pqq_{pid}_{q}")] for q in info["pq_qty"]])
-        if p.get("photo"):
-            try:
-                await message.answer_photo(p["photo"], caption=cap, reply_markup=kb)
-                return
-            except Exception:
-                pass
         await message.answer(cap, reply_markup=kb)
 
     @dp.callback_query(F.data.startswith("pqq_"))
@@ -24845,29 +24839,44 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ To'lov qildim", callback_data=f"pq_tp_{v}")]]))
 
     @dp.callback_query(F.data.startswith("pq_tp_"))
-    async def pq_topup_sent(callback: CallbackQuery):
-        uid = callback.from_user.id
+    async def pq_topup_ask_check(callback: CallbackQuery, state: FSMContext):
         v = int(callback.data.split("_")[2])
-        if sum(1 for t in info["pq_topups"].values() if t["uid"] == uid and t["status"] == "yangi") >= 3:
-            await callback.answer("Sizda tekshirilayotgan so'rovlar bor. Biroz kuting.", show_alert=True)
-            return
-        tid = str(info["next_pq_topup"])
-        info["next_pq_topup"] += 1
-        u = callback.from_user
-        info["pq_topups"][tid] = {"id": tid, "uid": uid, "name": f"@{u.username}" if u.username else u.full_name, "amount": v,
-                                  "status": "yangi", "ts": datetime.now().isoformat(timespec="seconds")}
-        save_data()
-        await callback.answer("✅ So'rov yuborildi")
+        await state.set_state(PqOrder.check)
+        await state.update_data(amount=v)
+        await callback.answer()
         try:
             await callback.message.edit_reply_markup(reply_markup=None)
         except Exception:
             pass
-        await callback.message.answer("✅ So'rovingiz adminga yuborildi. Tasdiqlangach hisobingiz to'ldiriladi.")
+        await callback.message.answer(f"🧾 {som(v)} so'm to'lov chekining rasmini (skrinshot) yuboring:\n<i>Bekor qilish: /cancel</i>")
+
+    @dp.message(PqOrder.check, F.photo)
+    async def pq_topup_sent(message: Message, state: FSMContext):
+        uid = message.from_user.id
+        v = (await state.get_data()).get("amount")
+        await state.clear()
+        if not v:
+            return
+        if sum(1 for t in info["pq_topups"].values() if t["uid"] == uid and t["status"] == "yangi") >= 3:
+            await message.answer("Sizda tekshirilayotgan so'rovlar bor. Biroz kuting.")
+            return
+        tid = str(info["next_pq_topup"])
+        info["next_pq_topup"] += 1
+        u = message.from_user
+        chk = message.photo[-1].file_id   # faqat Telegram file_id saqlanadi — botda fayl xotirasi band bo'lmaydi
+        info["pq_topups"][tid] = {"id": tid, "uid": uid, "name": f"@{u.username}" if u.username else u.full_name, "amount": v,
+                                  "check": chk, "status": "yangi", "ts": datetime.now().isoformat(timespec="seconds")}
+        save_data()
+        await message.answer("✅ Chekingiz adminga yuborildi. Tasdiqlangach hisobingiz to'ldiriladi.")
         for sid in staff_ids():
             try:
-                await callback.bot.send_message(sid, topup_text(info["pq_topups"][tid]), reply_markup=topup_kb(tid))
+                await message.bot.send_photo(sid, chk, caption=topup_text(info["pq_topups"][tid]), reply_markup=topup_kb(tid))
             except Exception:
                 pass
+
+    @dp.message(PqOrder.check)
+    async def pq_topup_need_photo(message: Message):
+        await message.answer("🧾 Iltimos, to'lov chekining rasmini yuboring (yoki /cancel).")
 
     def topup_text(t):
         st = {"yangi": "🆕 Kutilmoqda", "ok": "✅ Tasdiqlandi", "no": "❌ Rad etildi"}[t["status"]]
@@ -24897,7 +24906,10 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         except Exception:
             pass
         try:
-            await callback.message.edit_text(topup_text(t))
+            if callback.message.photo:
+                await callback.message.edit_caption(caption=topup_text(t))
+            else:
+                await callback.message.edit_text(topup_text(t))
         except Exception:
             pass
         await callback.answer("Saqlandi")
@@ -24911,7 +24923,10 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             await message.answer("💰 Kutilayotgan so'rov yo'q.")
             return
         for t in lst:
-            await message.answer(topup_text(t), reply_markup=topup_kb(t["id"]))
+            if t.get("check"):
+                await message.answer_photo(t["check"], caption=topup_text(t), reply_markup=topup_kb(t["id"]))
+            else:
+                await message.answer(topup_text(t), reply_markup=topup_kb(t["id"]))
 
     @dp.message(F.text == "➕ Balans qo'shish")
     async def pq_bal_add(message: Message, state: FSMContext):
@@ -25068,31 +25083,19 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         await callback.answer()
         await ask(callback.message, state, "price", f"Yangi narxni yozing (so'm, 1 {unit_of(info['pq_products'][pid])} uchun):", pid=pid)
 
-    @dp.message(F.text == "🖼 Rasm qo'shish")
-    async def pq_photo_pick(message: Message):
+    @dp.message(F.text == "📝 Mahsulot tavsifi")
+    async def pq_desc_pick(message: Message):
         if not is_admin(info, message.from_user.id):
             return
-        kb = pick_kb("pqph_")
-        await message.answer("Qaysi mahsulotga rasm qo'shasiz?" if kb else "Mahsulot yo'q.", reply_markup=kb)
+        kb = pick_kb("pqds_")
+        await message.answer("Qaysi mahsulotga tavsif yozasiz?" if kb else "Mahsulot yo'q.", reply_markup=kb)
 
-    @dp.callback_query(F.data.startswith("pqph_"))
-    async def pq_photo_ask(callback: CallbackQuery, state: FSMContext):
+    @dp.callback_query(F.data.startswith("pqds_"))
+    async def pq_desc_ask(callback: CallbackQuery, state: FSMContext):
         if not is_admin(info, callback.from_user.id):
             return
-        await state.clear()
-        await state.set_state(PqInput.photo)
-        await state.update_data(pid=callback.data.split("_", 1)[1])
-        await callback.message.answer("🖼 Mahsulot rasmini yuboring:")
         await callback.answer()
-
-    @dp.message(PqInput.photo, F.photo)
-    async def pq_photo_save(message: Message, state: FSMContext):
-        pid = (await state.get_data()).get("pid")
-        if pid in info["pq_products"]:
-            info["pq_products"][pid]["photo"] = message.photo[-1].file_id
-            save_data()
-            await message.answer("✅ Rasm saqlandi.", reply_markup=admin_kb())
-        await state.clear()
+        await ask(callback.message, state, "desc", "Mahsulot tavsifini yozing («-» — o'chirish):", pid=callback.data.split("_", 1)[1])
 
     @dp.message(F.text == "🗑 Mahsulot o'chirish")
     async def pq_del_pick(message: Message):
@@ -25203,7 +25206,7 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         info["pq_products"][pid] = {"name": d["name"], "price": d["price"], "cat": cid, "stock": True, "discount": 0, "sold": 0}
         save_data()
         await state.clear()
-        await callback.message.answer(f"✅ Mahsulot qo'shildi: {d['name']} — {som(d['price'])} so'm.\nRasm qo'shish uchun «🖼 Rasm qo'shish» ni bosing.")
+        await callback.message.answer(f"✅ Mahsulot qo'shildi: {d['name']} — {som(d['price'])} so'm.\nTavsif qo'shish uchun «📝 Mahsulot tavsifi» ni bosing.")
         await callback.answer()
 
     @dp.message(F.text == "💳 Karta raqami")
@@ -25377,6 +25380,14 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             save_data()
             await state.clear()
             await message.answer(f"✅ Yangi narx: {som(v)} so'm")
+        elif act == "desc":
+            if d.get("pid") not in info["pq_products"]:
+                await state.clear()
+                return
+            info["pq_products"][d["pid"]]["desc"] = "" if t == "-" else t[:500]
+            save_data()
+            await state.clear()
+            await message.answer("✅ Tavsif saqlandi.")
         elif act == "disc":
             v = num(t, 0, 90)
             if v is None or d.get("pid") not in info["pq_products"]:
@@ -25476,16 +25487,14 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         else:
             await state.clear()
 
-    # ---------- 📵 Mijozlar rasm/fayl yubora olmaydi ----------
+    # ---------- 📵 Chek rasmidan boshqa rasm/fayl qabul qilinmaydi (admin ham saqlay olmaydi) ----------
     @dp.message(F.photo | F.document | F.video | F.video_note | F.animation | F.sticker)
     async def pq_no_media(message: Message):
-        if is_staff(message.from_user.id):
-            return
         try:
             await message.delete()
         except Exception:
             pass
-        await message.answer("📵 Bu botga rasm yoki fayl yuborish mumkin emas. Hisobni to'ldirish uchun «💰 Hisobni to'ldirish» tugmasidan foydalaning.")
+        await message.answer("📵 Bu botga rasm yoki fayl yuborish mumkin emas (faqat hisobni to'ldirishda chek rasmi yuboriladi).")
 
 
 # ===================== /PAQILDOQ BOT =====================
