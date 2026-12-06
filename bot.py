@@ -24432,7 +24432,7 @@ PQ_ADMIN_ROWS = [
     ["🔢 Miqdor variantlari", "🎟 Promo-kodlar"],
     ["📢 Ommaviy xabar", "👥 Foydalanuvchilar"],
     ["🚫 Bloklash", "✅ Blokdan chiqarish"],
-    ["🏆 Top mahsulotlar", "📝 Salomlashuv matni"],
+    ["🏆 Top mahsulotlar", "📝 Matnlar"],
     ["📤 Eksport (CSV)", "🛠 Texnik tanaffus"],
     ["📡 Majburiy obuna", "👮 Adminlar"],
     ["◀️ Orqaga"],
@@ -24457,7 +24457,9 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
     info.setdefault("pq_fee", 35000)
     info.setdefault("pq_card", "")
     info.setdefault("maintenance_mode", False)
-    info.setdefault("welcome_text", "Salom! Botga xush kelibsiz 👋\nBu bot orqali paqildoq va salyutlarni zakaz qilishingiz mumkin ✅")
+    info.setdefault("welcome_text", "Bu bot nimalar qila oladi?\n\nSalom botga xush kelibsiz 👋\nBu bot orqali paqildoq va salyutlarni zakaz qilishingiz mumkin ✅")
+    info.setdefault("menu_hint", "Pastdagi tugmalardan birini bosing 👇")
+    info.setdefault("pay_note", "Bu dastavka uchun to'lov, tovar uchun emas — tovar pulini yetkazib berilganda to'laysiz.")
     if not info.get("pq_cats"):
         info["pq_cats"] = {"c1": {"name": "🧨 PAQILDOQLAR", "unit": "blok"}, "c2": {"name": "🎆 SALYUTLAR", "unit": "ta"}}
     info.setdefault("next_pq_order", 1)
@@ -24569,8 +24571,11 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             save_data()
         if not await gate(message):
             return
-        await message.answer("Bu bot nimalar qila oladi?\n\n" + info["welcome_text"])
-        await message.answer("Pastdagi tugmalardan birini bosing 👇", reply_markup=customer_kb(uid))
+        if info.get("menu_hint"):
+            await message.answer(info["welcome_text"])
+            await message.answer(info["menu_hint"], reply_markup=customer_kb(uid))
+        else:
+            await message.answer(info["welcome_text"], reply_markup=customer_kb(uid))
 
     @dp.message(Command("boshqaruv"))
     @dp.message(F.text == "🛠 Boshqaruv")
@@ -24761,7 +24766,7 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         await message.answer(
             f"💳 <b>Dastavka uchun to'lov</b>\n\n{info['pq_card']}\n\n"
             f"🚚 Dastavka narxi: <b>{som(fee)} so'm</b>\n"
-            "<i>Bu dastavka uchun to'lov, tovar uchun emas — tovar pulini yetkazib berilganda to'laysiz.</i>",
+            + (f"<i>{info['pay_note']}</i>" if info.get("pay_note") else ""),
             reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Dastavka uchun to'lov qildim", callback_data="pq_paid")]]))
 
     @dp.callback_query(F.data == "pq_paid")
@@ -25191,11 +25196,30 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         top = sorted(info["pq_products"].values(), key=lambda p: p.get("sold", 0), reverse=True)[:10]
         await message.answer("🏆 <b>Eng ko'p sotilganlar</b>\n\n" + ("\n".join(f"{n}. {p['name']} — {p.get('sold', 0)} {unit_of(p)}" for n, p in enumerate(top, 1)) or "Hali sotuv yo'q."))
 
-    @dp.message(F.text == "📝 Salomlashuv matni")
-    async def pq_welcome(message: Message, state: FSMContext):
+    PQ_TEXTS = {
+        "welcome_text": ("👋 /start matni", "Botga /start bosilganda chiqadigan asosiy matn"),
+        "menu_hint": ("🔽 Menyu eslatmasi", "/start dan keyin tugmalar bilan birga chiqadigan qisqa matn. «-» — o'chirish"),
+        "help_text": ("ℹ️ Yordam matni", "«ℹ️ Yordam» tugmasi bosilganda chiqadigan matn"),
+        "pay_note": ("💳 To'lov izohi", "Dastavka to'lovi oynasidagi izoh. «-» — o'chirish"),
+    }
+
+    @dp.message(F.text.in_({"📝 Matnlar", "📝 Salomlashuv matni"}))
+    async def pq_texts(message: Message):
         if not is_admin(info, message.from_user.id):
             return
-        await ask(message, state, "welcome", "Yangi salomlashuv matnini yozing.\n\nHozirgi:\n" + info["welcome_text"])
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=n, callback_data=f"pqtx_{k}")] for k, (n, _) in PQ_TEXTS.items()])
+        await message.answer("📝 <b>Matnlar</b>\n\nQaysi matnni o'zgartirasiz?", reply_markup=kb)
+
+    @dp.callback_query(F.data.startswith("pqtx_"))
+    async def pq_text_pick(callback: CallbackQuery, state: FSMContext):
+        if not is_admin(info, callback.from_user.id):
+            return
+        key = callback.data.split("_", 1)[1]
+        if key not in PQ_TEXTS:
+            return
+        await callback.answer()
+        cur = info.get(key) or "—"
+        await ask(callback.message, state, "text", f"<b>{PQ_TEXTS[key][0]}</b>\n{PQ_TEXTS[key][1]}.\n\nHozirgi matn:\n{cur}\n\nYangi matnni yozing:", key=key)
 
     @dp.message(F.text == "📤 Eksport (CSV)")
     async def pq_export(message: Message):
@@ -25320,11 +25344,15 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             save_data()
             await state.clear()
             await message.answer("✅ Bajarildi.")
-        elif act == "welcome":
-            info["welcome_text"] = message.html_text or t
+        elif act == "text":
+            key = d.get("key")
+            if key not in PQ_TEXTS:
+                await state.clear()
+                return
+            info[key] = "" if (t == "-" and key in ("menu_hint", "pay_note")) else (message.html_text or t)
             save_data()
             await state.clear()
-            await message.answer("✅ Salomlashuv matni saqlandi.")
+            await message.answer("✅ Matn saqlandi. /start bosib ko'ring.")
         else:
             await state.clear()
 
