@@ -24417,7 +24417,7 @@ class PqInput(StatesGroup):
 class PqOrder(StatesGroup):
     address = State()
     promo = State()
-    check = State()
+    topup = State()
 
 
 PQ_ORDER_STATUS = {"yangi": "🆕 Yangi", "tasdiq": "✅ Tasdiqlandi", "yetdi": "🚚 Yetkazildi", "bekor": "❌ Bekor qilindi"}
@@ -24434,12 +24434,13 @@ PQ_ADMIN_ROWS = [
     ["🚫 Bloklash", "✅ Blokdan chiqarish"],
     ["🏆 Top mahsulotlar", "📝 Matnlar"],
     ["📤 Eksport (CSV)", "🛠 Texnik tanaffus"],
+    ["💰 To'ldirish so'rovlari", "➕ Balans qo'shish"],
     ["📡 Majburiy obuna", "👮 Adminlar"],
     ["◀️ Orqaga"],
 ]
 PQ_ADMIN_TEXTS = {t for row in PQ_ADMIN_ROWS for t in row}
 PQ_NAV_TEXTS = {"🏠 Asosiy Menyu", "🔙 Orqaga", "🛒 Savatcha", "📦 Buyurtmalarim", "🏷 Narxlarni bilish", "ℹ️ Yordam",
-                "💳 Dastavka uchun to'lov", "✏️ Manzilni yozish", "🛠 Boshqaruv"}
+                "💳 Dastavka uchun to'lov", "✏️ Manzilni yozish", "🛠 Boshqaruv", "💰 Hisobni to'ldirish"}
 
 
 def setup_paqildoq_bot(dp: Dispatcher, token: str):
@@ -24463,6 +24464,9 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
     if not info.get("pq_cats"):
         info["pq_cats"] = {"c1": {"name": "🧨 PAQILDOQLAR", "unit": "blok"}, "c2": {"name": "🎆 SALYUTLAR", "unit": "ta"}}
     info.setdefault("next_pq_order", 1)
+    info.setdefault("pq_balance", {})      # {str(uid): so'm} — mijozning bot ichidagi hisobi
+    info.setdefault("pq_topups", {})       # hisob to'ldirish so'rovlari
+    info.setdefault("next_pq_topup", 1)
     setup_subscription_handlers(dp, token, admin_id)
     setup_admin_management(dp, token)
     setup_global_buttons_handler(dp, lambda m, s: pq_start(m))
@@ -24493,6 +24497,12 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         price = f"<s>{som(p['price'])}</s> <b>{som(eff_price(p))}</b> so'm (-{d}%)" if d else f"<b>{som(p['price'])}</b> so'm"
         return f"{p['name']} — {price} / {unit_of(p)}" + ("" if p.get("stock", True) else " ❌ tugagan")
 
+    def bal(uid):
+        return int(info["pq_balance"].get(str(uid), 0))
+
+    def bal_add(uid, amount):
+        info["pq_balance"][str(uid)] = bal(uid) + int(amount)
+
     def cart_total(uid):
         base = sum(i["price"] * i["qty"] for i in carts.get(uid, []))
         code = promos.get(uid)
@@ -24504,7 +24514,8 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         cats = [c["name"] for c in info["pq_cats"].values()]
         rows = [cats[i:i + 2] for i in range(0, len(cats), 2)]
         rows.append(["🏷 Narxlarni bilish", "🛒 Savatcha"])
-        rows.append(["📦 Buyurtmalarim", "ℹ️ Yordam"])
+        rows.append(["💰 Hisobni to'ldirish", "📦 Buyurtmalarim"])
+        rows.append(["ℹ️ Yordam"])
         if uid and is_staff(uid):
             rows.append(["🛠 Boshqaruv"])
         return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t) for t in r] for r in rows], resize_keyboard=True)
@@ -24759,38 +24770,24 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             await message.answer("📍 Avval manzilingizni kiriting (pastdagi tugma orqali).", reply_markup=order_kb())
             return
         fee = int(info["pq_fee"])
-        if not info["pq_card"]:
-            await finalize_order(message.bot, uid, message.from_user, None)
-            await message.answer("✅ Buyurtmangiz qabul qilindi! Tez orada siz bilan bog'lanamiz.", reply_markup=customer_kb(uid))
-            return
+        if fee > 0 and bal(uid) < fee:
+            if info["pq_card"]:
+                await message.answer(
+                    f"❌ Hisobingizda mablag' yetarli emas.\n\n🚚 Dastavka narxi: <b>{som(fee)} so'm</b>\n💼 Hisobingiz: <b>{som(bal(uid))} so'm</b>\n\n"
+                    "Avval hisobingizni to'ldiring 👇",
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💰 Hisobni to'ldirish", callback_data="pq_topup_go")]]))
+                return
+            paid = False   # karta sozlanmagan — dastavka haqi yetkazilganda to'lanadi
+        else:
+            paid = fee > 0
+            if paid:
+                bal_add(uid, -fee)
+        await finalize_order(message.bot, uid, message.from_user, paid)
         await message.answer(
-            f"💳 <b>Dastavka uchun to'lov</b>\n\n{info['pq_card']}\n\n"
-            f"🚚 Dastavka narxi: <b>{som(fee)} so'm</b>\n"
-            + (f"<i>{info['pay_note']}</i>" if info.get("pay_note") else ""),
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Dastavka uchun to'lov qildim", callback_data="pq_paid")]]))
+            "✅ Buyurtmangiz qabul qilindi!" + (f"\n💼 Hisobingizdan {som(fee)} so'm yechildi. Qoldiq: {som(bal(uid))} so'm" if paid else "\nDastavka haqi yetkazilganda to'lanadi.")
+            + "\nTez orada siz bilan bog'lanamiz.", reply_markup=customer_kb(uid))
 
-    @dp.callback_query(F.data == "pq_paid")
-    async def pq_paid(callback: CallbackQuery, state: FSMContext):
-        await state.set_state(PqOrder.check)
-        await callback.message.answer("🧾 To'lov chekining rasmini (skrinshot) yuboring:")
-        await callback.answer()
-
-    @dp.message(PqOrder.check, F.photo)
-    async def pq_check_photo(message: Message, state: FSMContext):
-        uid = message.from_user.id
-        if not carts.get(uid):
-            await state.clear()
-            await message.answer("🛒 Savatcha bo'sh.", reply_markup=customer_kb(uid))
-            return
-        await finalize_order(message.bot, uid, message.from_user, message.photo[-1].file_id)
-        await state.clear()
-        await message.answer("✅ Chekingiz yuborildi! Buyurtmangiz tekshirilgach, tasdiqlanadi.", reply_markup=customer_kb(uid))
-
-    @dp.message(PqOrder.check)
-    async def pq_check_other(message: Message):
-        await message.answer("🧾 Iltimos, chek rasmini yuboring.")
-
-    async def finalize_order(bot, uid, user, check_file):
+    async def finalize_order(bot, uid, user, fee_paid):
         base, disc, pct = cart_total(uid)
         cart = carts.pop(uid, [])
         code = promos.pop(uid, None)
@@ -24799,10 +24796,8 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         oid = str(info["next_pq_order"])
         info["next_pq_order"] += 1
         uname = f"@{user.username}" if user.username else user.full_name
-        info["user_usernames"] = info.get("user_usernames", {})
-        info["user_usernames"][str(uid)] = uname
         o = {"id": oid, "uid": uid, "name": uname, "items": cart, "total": base - disc, "disc": disc, "fee": int(info["pq_fee"]),
-             "addr": addrs.get(uid, {}), "check": check_file, "status": "yangi", "ts": datetime.now().isoformat(timespec="seconds")}
+             "fee_paid": bool(fee_paid), "addr": addrs.get(uid, {}), "status": "yangi", "ts": datetime.now().isoformat(timespec="seconds")}
         info["pq_orders"][oid] = o
         info["stats"]["orders"] = info["stats"].get("orders", 0) + 1
         save_data()
@@ -24811,15 +24806,122 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
                                                     InlineKeyboardButton(text="❌ Bekor", callback_data=f"pqo_no_{oid}")]])
         for sid in staff_ids():
             try:
-                if check_file:
-                    await bot.send_photo(sid, check_file, caption=txt, reply_markup=kb)
-                else:
-                    await bot.send_message(sid, txt, reply_markup=kb)
+                await bot.send_message(sid, txt, reply_markup=kb)
                 a = o["addr"]
                 if "lat" in a:
                     await bot.send_location(sid, a["lat"], a["lon"])
             except Exception as e:
                 logging.info(f"Paqildoq: xodimga yuborilmadi {sid}: {e}")
+
+    # ---------- 💰 Hisobni to'ldirish (rasm/chek yo'q — admin tasdiqlaydi) ----------
+    async def topup_start(message, state, uid):
+        if not await gate(message):
+            return
+        if not info["pq_card"]:
+            await message.answer("💰 Hisobni to'ldirish hozircha mavjud emas. Admin bilan bog'laning.")
+            return
+        await state.set_state(PqOrder.topup)
+        await message.answer(f"💼 Hisobingiz: <b>{som(bal(uid))} so'm</b>\n\n💰 To'ldirish summasini yozing (so'mda, kamida 1 000):")
+
+    @dp.message(F.text == "💰 Hisobni to'ldirish")
+    async def pq_topup(message: Message, state: FSMContext):
+        await topup_start(message, state, message.from_user.id)
+
+    @dp.callback_query(F.data == "pq_topup_go")
+    async def pq_topup_go(callback: CallbackQuery, state: FSMContext):
+        await callback.answer()
+        await topup_start(callback.message, state, callback.from_user.id)
+
+    @dp.message(PqOrder.topup)
+    async def pq_topup_amount(message: Message, state: FSMContext):
+        v = num(message.text, 1000, 100_000_000)
+        if v is None:
+            await message.answer("❌ Summani raqam bilan yozing (kamida 1 000). Bekor qilish: /cancel")
+            return
+        await state.clear()
+        await message.answer(
+            f"💳 <b>Hisobni to'ldirish — {som(v)} so'm</b>\n\n{info['pq_card']}\n\n"
+            f"Yuqoridagi kartaga <b>{som(v)} so'm</b> o'tkazing, so'ng pastdagi tugmani bosing. Admin tekshirib, hisobingizga qo'shadi.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ To'lov qildim", callback_data=f"pq_tp_{v}")]]))
+
+    @dp.callback_query(F.data.startswith("pq_tp_"))
+    async def pq_topup_sent(callback: CallbackQuery):
+        uid = callback.from_user.id
+        v = int(callback.data.split("_")[2])
+        if sum(1 for t in info["pq_topups"].values() if t["uid"] == uid and t["status"] == "yangi") >= 3:
+            await callback.answer("Sizda tekshirilayotgan so'rovlar bor. Biroz kuting.", show_alert=True)
+            return
+        tid = str(info["next_pq_topup"])
+        info["next_pq_topup"] += 1
+        u = callback.from_user
+        info["pq_topups"][tid] = {"id": tid, "uid": uid, "name": f"@{u.username}" if u.username else u.full_name, "amount": v,
+                                  "status": "yangi", "ts": datetime.now().isoformat(timespec="seconds")}
+        save_data()
+        await callback.answer("✅ So'rov yuborildi")
+        try:
+            await callback.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        await callback.message.answer("✅ So'rovingiz adminga yuborildi. Tasdiqlangach hisobingiz to'ldiriladi.")
+        for sid in staff_ids():
+            try:
+                await callback.bot.send_message(sid, topup_text(info["pq_topups"][tid]), reply_markup=topup_kb(tid))
+            except Exception:
+                pass
+
+    def topup_text(t):
+        st = {"yangi": "🆕 Kutilmoqda", "ok": "✅ Tasdiqlandi", "no": "❌ Rad etildi"}[t["status"]]
+        return (f"💰 <b>Hisob to'ldirish #{t['id']}</b> — {st}\n👤 {html_escape(t['name'])} (<code>{t['uid']}</code>)\n"
+                f"💵 Summa: <b>{som(t['amount'])}</b> so'm\n🕒 {t['ts']}")
+
+    def topup_kb(tid):
+        return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"pqt_ok_{tid}"),
+                                                      InlineKeyboardButton(text="❌ Rad etish", callback_data=f"pqt_no_{tid}")]])
+
+    @dp.callback_query(F.data.startswith("pqt_"))
+    async def pq_topup_decide(callback: CallbackQuery):
+        if not is_staff(callback.from_user.id):
+            return
+        _, act, tid = callback.data.split("_", 2)
+        t = info["pq_topups"].get(tid)
+        if not t or t["status"] != "yangi":
+            await callback.answer("Bu so'rov allaqachon ko'rib chiqilgan.", show_alert=True)
+            return
+        t["status"] = act
+        if act == "ok":
+            bal_add(t["uid"], t["amount"])
+        save_data()
+        try:
+            await callback.bot.send_message(t["uid"], (f"✅ Hisobingiz {som(t['amount'])} so'mga to'ldirildi. Hozirgi hisob: {som(bal(t['uid']))} so'm")
+                                            if act == "ok" else f"❌ #{tid} to'ldirish so'rovi rad etildi. Savollar bo'lsa admin bilan bog'laning.")
+        except Exception:
+            pass
+        try:
+            await callback.message.edit_text(topup_text(t))
+        except Exception:
+            pass
+        await callback.answer("Saqlandi")
+
+    @dp.message(F.text == "💰 To'ldirish so'rovlari")
+    async def pq_topups_list(message: Message):
+        if not is_staff(message.from_user.id):
+            return
+        lst = [t for t in info["pq_topups"].values() if t["status"] == "yangi"][-15:]
+        if not lst:
+            await message.answer("💰 Kutilayotgan so'rov yo'q.")
+            return
+        for t in lst:
+            await message.answer(topup_text(t), reply_markup=topup_kb(t["id"]))
+
+    @dp.message(F.text == "➕ Balans qo'shish")
+    async def pq_bal_add(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        await ask(message, state, "bal", "Foydalanuvchi ID va summani yozing (ayirish uchun minus bilan).\nMasalan: <code>123456789 50000</code>")
+
+    @dp.message(F.text == "💼 Hisobim")
+    async def pq_my_bal(message: Message):
+        await message.answer(f"💼 Hisobingiz: <b>{som(bal(message.from_user.id))} so'm</b>")
 
     def order_text(o):
         items = "\n".join(f"• {i['name']} × {i['qty']} {i['unit']} = {som(i['price'] * i['qty'])}" for i in o["items"])
@@ -24828,7 +24930,7 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         return (f"🧾 <b>Buyurtma #{o['id']}</b> — {PQ_ORDER_STATUS.get(o['status'], o['status'])}\n"
                 f"👤 {html_escape(o['name'])} (<code>{o['uid']}</code>)\n\n{items}\n\n"
                 f"💰 Tovar: <b>{som(o['total'])}</b> so'm" + (f" (promo -{som(o['disc'])})" if o.get('disc') else "") +
-                f"\n🚚 Dastavka: {som(o['fee'])} so'm\n🏠 Manzil: {html_escape(addr)}\n🕒 {o['ts']}")
+                f"\n🚚 Dastavka: {som(o['fee'])} so'm" + (" ✅ hisobdan to'langan" if o.get("fee_paid") else " (yetkazilganda)") + f"\n🏠 Manzil: {html_escape(addr)}\n🕒 {o['ts']}")
 
     @dp.callback_query(F.data.startswith("pqo_"))
     async def pq_order_action(callback: CallbackQuery):
@@ -24847,6 +24949,9 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             await callback.answer("Bu buyurtma allaqachon yetkazilgan.", show_alert=True)
             return
         o["status"] = new
+        if new == "bekor" and o.get("fee_paid"):
+            bal_add(o["uid"], o["fee"])
+            o["fee_paid"] = False
         if new == "yetdi":
             info["stats"]["revenue"] = info["stats"].get("revenue", 0) + o["total"]
             for i in o["items"]:
@@ -24855,7 +24960,7 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
         save_data()
         msg = {"tasdiq": "✅ Buyurtmangiz tasdiqlandi, tez orada yetkaziladi.",
                "yetdi": "🚚 Buyurtmangiz yetkazildi. Xaridingiz uchun rahmat!",
-               "bekor": "❌ Buyurtmangiz bekor qilindi. Savollar bo'lsa admin bilan bog'laning."}[new]
+               "bekor": "❌ Buyurtmangiz bekor qilindi. To'langan dastavka haqi hisobingizga qaytarildi. Savollar bo'lsa admin bilan bog'laning."}[new]
         try:
             await callback.bot.send_message(o["uid"], f"#{oid}: {msg}")
         except Exception:
@@ -25344,6 +25449,21 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             save_data()
             await state.clear()
             await message.answer("✅ Bajarildi.")
+        elif act == "bal":
+            parts = t.split()
+            try:
+                uid2, amt = int(parts[0]), int(parts[1])
+            except (ValueError, IndexError):
+                await message.answer("❌ Format: ID SUMMA — masalan: 123456789 50000")
+                return
+            bal_add(uid2, amt)
+            save_data()
+            await state.clear()
+            await message.answer(f"✅ Hisob yangilandi. Hozirgi: {som(bal(uid2))} so'm")
+            try:
+                await message.bot.send_message(uid2, f"💼 Hisobingiz o'zgardi: {'+' if amt >= 0 else ''}{som(amt)} so'm. Hozirgi: {som(bal(uid2))} so'm")
+            except Exception:
+                pass
         elif act == "text":
             key = d.get("key")
             if key not in PQ_TEXTS:
@@ -25355,6 +25475,17 @@ def setup_paqildoq_bot(dp: Dispatcher, token: str):
             await message.answer("✅ Matn saqlandi. /start bosib ko'ring.")
         else:
             await state.clear()
+
+    # ---------- 📵 Mijozlar rasm/fayl yubora olmaydi ----------
+    @dp.message(F.photo | F.document | F.video | F.video_note | F.animation | F.sticker)
+    async def pq_no_media(message: Message):
+        if is_staff(message.from_user.id):
+            return
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        await message.answer("📵 Bu botga rasm yoki fayl yuborish mumkin emas. Hisobni to'ldirish uchun «💰 Hisobni to'ldirish» tugmasidan foydalaning.")
 
 
 # ===================== /PAQILDOQ BOT =====================
