@@ -45,6 +45,8 @@ def admin_contact_url() -> str:
     return f"tg://user?id={ADMIN_ID}"
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+# 429 (limit) bo'lsa keyingi modelga o'tiladi — har bir modelning limiti alohida hisoblanadi
+GEMINI_MODELS = [m.strip() for m in os.getenv("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash").split(",") if m.strip()]
 DATA_FILE = os.getenv("DATA_FILE_PATH", "bots_data.json")  # Railway Volume ulasangiz, masalan: /data/bots_data.json
 TRIAL_DAYS = 7
 
@@ -1862,14 +1864,43 @@ async def check_daily_limit(event, info: dict) -> bool:
     return True
 
 
-async def ask_gemini_chat(contents: list) -> str:
+GEMINI_LIMIT_HIT = [0.0]   # oxirgi marta hamma model limitga tushgan vaqt
+
+
+async def gemini_post(payload: dict, timeout: float = 45) -> dict:
+    """Gemini'ga so'rov. 429/5xx bo'lsa zaxira modellarga o'tadi va ozgina kutib qayta urinadi.
+    Hamma urinish o'tmasa — oxirgi xatoni ko'taradi."""
     headers = {"x-goog-api-key": GEMINI_API_KEY, "content-type": "application/json"}
-    payload = {"contents": contents}
-    async with httpx.AsyncClient(timeout=30) as client:
-        resp = await client.post(GEMINI_URL, headers=headers, json=payload)
-        resp.raise_for_status()
-        result = resp.json()
-        return result["candidates"][0]["content"]["parts"][0]["text"]
+    last = None
+    for attempt in range(2):
+        for model in GEMINI_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            try:
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    r = await client.post(url, headers=headers, json=payload)
+                if r.status_code in (429, 500, 502, 503, 504):
+                    last = RuntimeError(f"{model}: HTTP {r.status_code}")
+                    logging.info(f"gemini {model} -> {r.status_code}, keyingi modelga o'tilmoqda")
+                    continue
+                r.raise_for_status()
+                return r.json()
+            except httpx.HTTPStatusError as e:
+                if e.response.status_code in (400, 404):   # model/tool qo'llab-quvvatlanmaydi — keyingisini sinaymiz
+                    last = e
+                    continue
+                raise
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                last = e
+                continue
+        if attempt == 0:
+            await asyncio.sleep(2.5)
+    GEMINI_LIMIT_HIT[0] = time.time()
+    raise last or RuntimeError("gemini: javob yo'q")
+
+
+async def ask_gemini_chat(contents: list) -> str:
+    result = await gemini_post({"contents": contents}, timeout=30)
+    return result["candidates"][0]["content"]["parts"][0]["text"]
 
 
 async def ask_gemini(prompt: str) -> str:
@@ -12303,20 +12334,26 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         if not raw:
             await message.answer("❌ Nomni matn ko'rinishida yozing:")
             return
+        lab = kino_parse_labeled(raw)
         meta = kino_parse_meta(raw)
         if meta:
             title, genres, year = meta["title"], meta["genres"], meta["year"]
         else:
-            title, genres, year = (raw.splitlines()[0])[:80], [], None
-            if GEMINI_API_KEY and len(raw) <= 100:
+            if lab:
+                title, genres, year = lab["title"], lab["genres"], lab["year"]
+            else:
+                title, genres, year = (raw.splitlines()[0])[:80], [], None
+            if (not genres or not year) and GEMINI_API_KEY and len(raw) <= 300:
                 wait = await message.answer("🔎 AI orqali kino ma'lumotlari qidirilmoqda...")
-                ai = await kino_ai_lookup(title)
+                ai = await kino_ai_lookup(title + (f" ({year})" if year else ""))
                 try:
                     await wait.delete()
                 except Exception:
                     pass
                 if ai:
-                    title, genres, year = ai["title"], ai["genres"], ai["year"]
+                    title = ai["title"]
+                    genres = genres or ai["genres"]
+                    year = year or ai["year"]
                     if len(ai.get("desc") or "") >= KINO_WEB_MIN_DESC:
                         await state.update_data(ai_desc=ai["desc"])
                     meta = {"ai": True}
@@ -12326,7 +12363,11 @@ def setup_kino_bot(dp: Dispatcher, token: str):
                         + ("\n📝 Tavsif ham yozildi." if ai.get("desc") else "")
                         + "\n\n<i>Noto'g'ri bo'lsa, keyin «🏷 Janr belgilash» orqali tuzatish mumkin.</i>")
                 else:
-                    await message.answer("ℹ️ AI kinoni topa olmadi. Janr va yilni o'zingiz kiriting.")
+                    limit = time.time() - GEMINI_LIMIT_HIT[0] < 120
+                    await message.answer("ℹ️ AI hozir band (limit) — birozdan so'ng qayta urinib ko'ring yoki janr va yilni o'zingiz kiriting."
+                                         if limit else "ℹ️ AI kinoni topa olmadi. Janr va yilni o'zingiz kiriting.")
+            if lab and not (meta and meta.get("ai")):
+                meta = {"ai": False}
         await state.update_data(title=title, genres=genres, year=year)
         if meta and not meta.get("ai"):
             await message.answer(
@@ -29377,19 +29418,28 @@ async def kino_ai_lookup(query: str):
         "- Aniq topa olmasangiz found=false yozing, o'ylab topmang.\n"
         "So'rov: " + query[:120]
     )
-    payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-               "tools": [{"google_search": {}}]}
-    headers = {"x-goog-api-key": GEMINI_API_KEY, "content-type": "application/json"}
-    try:
-        async with httpx.AsyncClient(timeout=45) as client:
-            r = await client.post(GEMINI_URL, headers=headers, json=payload)
-            r.raise_for_status()
-            parts = r.json()["candidates"][0]["content"]["parts"]
-        txt = "".join(p.get("text", "") for p in parts)
-        s, e = txt.find("{"), txt.rfind("}")
-        data = json.loads(txt[s:e + 1])
-    except Exception as ex:
-        logging.warning(f"kino_ai_lookup: {ex}")
+    ck = kino_norm_word(query)
+    hit = _KINO_AI_CACHE.get(ck)
+    if hit and time.time() - hit[0] < 86400:
+        return hit[1]
+    data = None
+    for use_search in (True, False):   # avval Google qidiruvi bilan, bo'lmasa modelning o'z bilimi bilan
+        payload = {"contents": [{"role": "user", "parts": [{"text": prompt}]}]}
+        if use_search:
+            payload["tools"] = [{"google_search": {}}]
+        else:
+            payload["generationConfig"] = {"responseMimeType": "application/json"}
+        try:
+            resp = await gemini_post(payload)
+            parts = resp["candidates"][0]["content"]["parts"]
+            txt = "".join(p.get("text", "") for p in parts)
+            s_, e_ = txt.find("{"), txt.rfind("}")
+            data = json.loads(txt[s_:e_ + 1])
+            break
+        except Exception as ex:
+            logging.warning(f"kino_ai_lookup ({'search' if use_search else 'plain'}): {ex}")
+            data = None
+    if data is None:
         return None
     if not data.get("found"):
         return None
@@ -29408,8 +29458,12 @@ async def kino_ai_lookup(query: str):
     desc = str(data.get("desc") or "").strip()[:900]
     if not title or not (genres or year):
         return None
-    return {"title": title, "genres": genres[:3], "year": year, "desc": desc}
+    res = {"title": title, "genres": genres[:3], "year": year, "desc": desc}
+    _KINO_AI_CACHE[ck] = (time.time(), res)
+    return res
 
+
+_KINO_AI_CACHE = {}
 
 KINO_GENRES = ["Fantastika", "Triller", "Drama", "Komediya", "Jangari", "Sarguzasht", "Qo'rqinchli", "Detektiv",
                "Melodrama", "Tarixiy", "Animatsiya", "Oilaviy", "Urush", "Fentezi", "Kriminal", "Mistika",
@@ -29441,6 +29495,30 @@ for _g in KINO_GENRES:
 
 def kino_genre_of(word: str):
     return KINO_GENRE_ALIASES.get(kino_norm_word(word))
+
+
+def kino_parse_labeled(text: str):
+    """«• Film nomi: Anna\n• Chiqarilgan yili: 2019\n• Janr: Drama» ko'rinishidagi yorliqli xabarni ajratadi.
+    -> {"title","genres","year"} yoki None (nom yorlig'i bo'lmasa)."""
+    title, year, genres = None, None, []
+    for ln in (text or "").splitlines():
+        m = re.match(r"^\s*[•\-–—*▪️🎬🎞📅🏷]*\s*([^:：]{2,30})[:：]\s*(.+?)\s*$", ln)
+        if not m:
+            continue
+        key, val = kino_norm_word(m.group(1)), m.group(2).strip()
+        if key in ("film nomi", "kino nomi", "nomi", "nom", "serial nomi", "film", "kino", "title"):
+            title = val[:80]
+        elif key in ("chiqarilgan yili", "chiqarilgan yil", "yili", "yil", "year", "chiqqan yili"):
+            ym = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", val)
+            year = int(ym.group(1)) if ym else None
+        elif key in ("janr", "janri", "janrlar", "genre"):
+            for t in re.split(r"[,/&;]+|\s+va\s+", val):
+                g = kino_genre_of(t)
+                if g and g not in genres:
+                    genres.append(g)
+    if not title:
+        return None
+    return {"title": title, "genres": genres[:5], "year": year}
 
 
 def kino_parse_meta(text: str):
