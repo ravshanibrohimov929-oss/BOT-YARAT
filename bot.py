@@ -12580,12 +12580,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         sorted_eps = sorted(int(k) for k in episodes.keys())
         total = len(sorted_eps)
         file_id = episodes.get(str(ep_num))
-        caption = (
-            f"🎬 <b>{series['title']}</b>\n"
-            f"🆔 Kodi: {code}\n"
-            f"📁 Qism: {ep_num}/{total}\n\n"
-            f"{series.get('desc', '')}"
-        )
+        caption = kino_caption(code, series, [f"📁 Qism: {ep_num}/{total}"])
         buttons = []
         row = []
         for n in sorted_eps:
@@ -13085,9 +13080,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         e = info["movies"].get(code)
         if not e or not e.get("file_id"):
             return
-        caption = f"🎬 Kod: {code}"
-        if e.get("desc"):
-            caption += f"\n\n{e['desc']}"
+        caption = kino_caption(code, e)
         try:
             try:
                 await get_bot_username(bot)
@@ -14836,9 +14829,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
                 pass
             await send_series_episode(target.answer_video, entry, code, 1, uid=uid)
         else:
-            caption = f"🎬 Kod: {code}"
-            if entry.get("desc"):
-                caption += f"\n\n{entry['desc']}"
+            caption = kino_caption(code, entry)
             try:
                 await get_bot_username(target.bot)
             except Exception:
@@ -29345,6 +29336,29 @@ def kino_auth(request, perm=None, perm_post=None):
     if need and not admin_has_perm(info, uid, need):
         return None, None, None, web.json_response({"error": "no_perm"}, status=403, headers=_NO_STORE)
     return token, info, uid, None
+
+
+def kino_caption(code, e: dict, extra_lines=None) -> str:
+    """Kino ostidagi matn: avval NOM, JANR, YIL, KOD (va qism), keyin SYUJET (tavsif). Telegram limiti — 1024 belgi."""
+    head = []
+    title = (e.get("title") or "").strip()
+    head.append(f"🎬 <b>{html_escape(title)}</b>" if title else "🎬 Kino")
+    if e.get("genres"):
+        head.append("🏷 Janr: " + html_escape(", ".join(e["genres"])))
+    if e.get("year"):
+        head.append(f"📅 Yil: {e['year']}")
+    head.append(f"🆔 Kod: {code}")
+    head += list(extra_lines or [])
+    text = "\n".join(head)
+    desc = (e.get("desc") or "").strip()
+    if desc:
+        room = 1024 - len(text) - len("\n\n📝 ") - 5
+        if room > 40:
+            if len(desc) > room:   # kesilganda ochiq teg qolib ketmasligi uchun teglar olib tashlanadi
+                desc = html_escape(re.sub(r"<[^>]*>", "", desc))
+                desc = desc[:room].rstrip() + "…"
+            text += "\n\n📝 " + desc
+    return text[:1024]
 
 
 # ---------- Janr / yil (nom - janr - yil) ----------
