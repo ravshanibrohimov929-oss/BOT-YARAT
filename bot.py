@@ -15755,6 +15755,13 @@ def setup_kino_bot(dp: Dispatcher, token: str):
                     InlineKeyboardButton(text="📩 Shu kinoni so'rash", callback_data=f"kreq_{code}")
                 ]])
             await message.answer("❌ Bunday kodli film topilmadi.", reply_markup=not_found_kb)
+            if is_admin(info, uid) and not code.isdigit():
+                # Admin kino qo'shayotgan bo'lsa-yu, bot qayta ishga tushgani (yangilanish) sabab jarayon uzilgan bo'lishi mumkin
+                await message.answer(
+                    "ℹ️ <b>Admin eslatma:</b> agar siz kino qo'shayotgan bo'lsangiz — bot yangilanganda yoki qayta ishga tushganda "
+                    "jarayon to'xtaydi (shuning uchun matningiz kod deb qabul qilindi).\n"
+                    "Qaytadan boshlang: <b>🛠 Boshqaruv → 🎬 Kinolar → 🎞 Kino qo'shish</b>.",
+                    reply_markup=ultra_admin_kb())
             return
 
         if is_pro() and info.get("vip_system", True) and kino_is_vip(info, code) and not is_premium_user(uid):
