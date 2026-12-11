@@ -1505,7 +1505,7 @@ def autotext_build():
         for fn in tree.body:
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            uses_main = fn.name in ("setup_platform_bot", "trial_warning_loop", "topup_nudge_loop") or any(
+            uses_main = fn.name in ("setup_platform_bot", "trial_warning_loop", "topup_nudge_loop", "paywall_sweep") or any(
                 isinstance(n, ast.Name) and n.id == "main_bot" for n in ast.walk(fn))
             if not uses_main:
                 continue
@@ -27000,6 +27000,7 @@ async def start_child_bot(token: str, bot_type: str):
         logging.error(f"delete_webhook xatosi ({token[-6:]}): {e}")
     child_dp = Dispatcher(storage=MemoryStorage())
     install_edit_in_place(child_dp)
+    child_dp.update.outer_middleware(BotPaywallMiddleware(token))   # to'lov qulfi — eng birinchi
     child_dp.update.outer_middleware(BotMetricsMiddleware(token))
     SETUP_FUNCTIONS[bot_type](child_dp, token)
     if bot_type in ("kino_pro",):
@@ -27204,6 +27205,50 @@ async def trial_warning_loop():
             logging.error(f"trial_warning_loop xatosi: {e}")
 
         await asyncio.sleep(6 * 60 * 60)  # 6 soat
+
+
+async def paywall_sweep():
+    """Muddati tugagan botlar uchun egasiga BIR MARTA «bot to'xtatildi» xabarini yuboradi; to'lov qilinsa belgi tozalanadi."""
+    changed = False
+    for token, info in list(data["bots"].items()):
+        try:
+            if is_active(info):
+                if info.pop("paywall_notified", None):
+                    changed = True
+                continue
+            if info.get("paywall_notified"):
+                continue
+            amount = next_payment_amount(info)
+            renewal = bool(info.get("paid_until"))
+            info["paywall_notified"] = datetime.now().isoformat(timespec="seconds")
+            changed = True
+            left = ""
+            if not renewal:
+                exp = _trial_expiry_unpaid(info)
+                if exp:
+                    d = max(0, int((exp + timedelta(days=AUTO_DELETE_GRACE_DAYS) - datetime.now()).total_seconds() // 86400))
+                    left = f"\n\n🗑 {d} kundan keyin to'lov qilinmasa, bot dasturdan butunlay o'chiriladi."
+            await main_bot.send_message(
+                info["admin_id"],
+                f"⛔ <b>Botingiz to'xtatildi</b>\n\n{BOT_TYPES.get(info['type'])} (<b>{html_escape(str(info.get('name', '')))}</b>) uchun "
+                f"{'oylik to' + chr(39) + 'lov' if renewal else 'bepul sinov'} muddati tugadi va to'lov qilinmadi — bot hozir hech kimga javob bermaydi.\n\n"
+                f"Qayta yoqish: <b>{amount:,} so'm/oy</b>. «🤖 Botlarim» → botni tanlang → «💰 To'lov»."
+                + left,
+                reply_markup=contact_admin_kb(),
+            )
+        except Exception as e:
+            logging.info(f"To'lov qulfi xabari ({token[-6:]}): {e}")
+    if changed:
+        save_data()
+
+
+async def paywall_loop():
+    while True:
+        try:
+            await paywall_sweep()
+        except Exception as e:
+            logging.error(f"paywall_loop xatosi: {e}")
+        await asyncio.sleep(5 * 60)
 
 
 async def topup_nudge_loop():
@@ -31938,6 +31983,47 @@ def bot_metric(info: dict, key: str, n: int = 1, err_type: str = None) -> None:
         pass
 
 
+class BotPaywallMiddleware(BaseMiddleware):
+    """To'lov qulfi: muddati tugagan (sinov/oylik to'lov) botda HECH QANDAY xabar yoki tugma ishlamaydi.
+    Barcha bot turlari uchun bitta joyda — har bir handler alohida tekshirishiga bog'liq emas.
+    Platforma egasi/to'liq adminlar botlari (is_active) hech qachon to'xtatilmaydi."""
+
+    def __init__(self, token: str):
+        self.token = token
+        self._seen = {}
+
+    async def __call__(self, handler, event, payload):
+        info = data["bots"].get(self.token)
+        if info is None or is_active(info):
+            return await handler(event, payload)
+        if getattr(event, "my_chat_member", None) is not None or getattr(event, "chat_member", None) is not None:
+            return await handler(event, payload)
+        msg = getattr(event, "message", None)
+        cq = getattr(event, "callback_query", None)
+        target = msg or cq
+        if target is None or target.from_user is None:
+            return None            # inline so'rov va boshqalar — jim e'tiborsiz qoldiriladi
+        uid = target.from_user.id
+        owner = is_admin(info, uid)
+        now = time.time()
+        gap = 60 if owner else 600
+        try:
+            if cq is not None:
+                if owner and now - self._seen.get(uid, 0) > gap:
+                    self._seen[uid] = now
+                    await check_active(cq, info, info["admin_id"])
+                else:
+                    await cq.answer("⛔ Bot to'xtatilgan: to'lov muddati tugagan." if owner else "🚧 Bot vaqtincha ishlamayapti.", show_alert=True)
+            elif now - self._seen.get(uid, 0) > gap:
+                self._seen[uid] = now
+                await check_active(msg, info, info["admin_id"])
+            if len(self._seen) > 5000:
+                self._seen.clear()
+        except Exception as e:
+            logging.info(f"To'lov qulfi xabari yuborilmadi ({self.token[-6:]}): {e}")
+        return None
+
+
 class BotMetricsMiddleware(BaseMiddleware):
     """Har bir bolalar botiga ulanadi va statistika yig'adi (handlerlarga tegmaydi)."""
 
@@ -35823,6 +35909,7 @@ async def main():
             logging.error(f"Klon ishga tushmadi: {e}")
     asyncio.create_task(trial_warning_loop())
     asyncio.create_task(topup_nudge_loop())
+    asyncio.create_task(paywall_loop())
     asyncio.create_task(kino_scheduler_loop())
     asyncio.create_task(kino_sched_post_loop())
     try:
