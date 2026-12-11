@@ -4792,7 +4792,7 @@ def setup_platform_bot(dp: Dispatcher):
             return
         await message.answer(f"💼 <b>Mening daromadim</b>\n\n💰 Jami: {sub['earnings']:,} so'm")
 
-    def type_detail_text(bot_type: str) -> str:
+    def type_detail_text(bot_type: str, uid: int = None) -> str:
         desc = BOT_DESCRIPTIONS.get(bot_type, "")
         if bot_type in ("kino_pro",):
             price_line = "💰 Oylik to'lov: tarifga qarab belgilanadi"
@@ -4800,7 +4800,9 @@ def setup_platform_bot(dp: Dispatcher):
             price = data["type_prices"].get(bot_type, data.get("other_bot_price", DEFAULT_OTHER_BOT_PRICE))
             price_line = f"💰 Oylik to'lov: {price:,} so'm/oy"
         trial_cfg = get_trial_config(bot_type)
-        if trial_cfg.get("enabled", True):
+        if uid and is_full_admin(uid):
+            trial_line = "♾ Admin uchun bepul sinov ham, oylik to'lov ham yo'q — bot umrbod ishlaydi"
+        elif trial_cfg.get("enabled", True):
             trial_line = f"🎁 Bepul sinov muddati: {trial_cfg.get('days', TRIAL_DAYS)} kun"
         else:
             trial_line = "💰 Bepul sinov yo'q — bot yaratilgach darhol to'lov talab qilinadi"
@@ -4869,7 +4871,7 @@ def setup_platform_bot(dp: Dispatcher):
             await callback.answer()
             return
         await state.update_data(media_kind=None)
-        await callback.message.edit_text(type_detail_text(bot_type), reply_markup=type_detail_kb(bot_type))
+        await callback.message.edit_text(type_detail_text(bot_type, callback.from_user.id), reply_markup=type_detail_kb(bot_type))
         await callback.answer()
 
     @dp.callback_query(F.data.startswith("mkind_"))
@@ -4880,7 +4882,7 @@ def setup_platform_bot(dp: Dispatcher):
             return
         await state.update_data(media_kind=key)
         k = MEDIA_KINDS[key]
-        text = type_detail_text("kino_pro").replace(BOT_TYPES["kino_pro"], f"{k['emoji']} {k['name']} bot", 1)
+        text = type_detail_text("kino_pro", callback.from_user.id).replace(BOT_TYPES["kino_pro"], f"{k['emoji']} {k['name']} bot", 1)
         text += f"\n\n{k['short']}"
         await callback.message.edit_text(text, reply_markup=type_detail_kb("kino_pro"))
         await callback.answer()
@@ -4891,7 +4893,7 @@ def setup_platform_bot(dp: Dispatcher):
         if not is_type_available(bot_type):
             await callback.answer("⛔ Bu bot turi hozircha mavjud emas.", show_alert=True)
             return
-        await callback.message.edit_text(type_detail_text(bot_type), reply_markup=type_detail_kb(bot_type))
+        await callback.message.edit_text(type_detail_text(bot_type, callback.from_user.id), reply_markup=type_detail_kb(bot_type))
         await callback.answer()
 
     @dp.callback_query(F.data.startswith("tariffpreview_"))
@@ -4979,7 +4981,9 @@ def setup_platform_bot(dp: Dispatcher):
             tariff = get_bot_tariff(info)
             price_note = f"💰 Oylik narx: {tariff['price']:,} so'm/oy\n"
             trial_cfg = get_trial_config(bot_type)
-            if info.get("skip_trial"):
+            if is_full_admin(info.get("admin_id")):
+                trial_note = "♾ Admin boti — sinov ham, to'lov ham yo'q, umrbod ishlaydi.\n"
+            elif info.get("skip_trial"):
                 trial_note = "💰 Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to'lov qiling.\n"
             elif trial_cfg.get("enabled", True):
                 trial_note = f"🎁 {trial_cfg.get('days', TRIAL_DAYS)} kunlik bepul sinov boshlandi!\n"
@@ -5032,7 +5036,9 @@ def setup_platform_bot(dp: Dispatcher):
 
         tariff = get_tariff(tariff_id, bot_type)
         trial_cfg = get_trial_config(bot_type)
-        if info.get("skip_trial"):
+        if is_full_admin(info.get("admin_id")):
+            trial_note = "♾ Admin boti — sinov ham, to'lov ham yo'q, umrbod ishlaydi.\n"
+        elif info.get("skip_trial"):
             trial_note = "💰 Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to'lov qiling.\n"
         elif trial_cfg.get("enabled", True):
             trial_note = f"🎁 {trial_cfg.get('days', TRIAL_DAYS)} kunlik bepul sinov boshlandi!\n"
@@ -27163,6 +27169,8 @@ async def trial_warning_loop():
         try:
             today = datetime.now().strftime("%Y-%m-%d")
             for token, info in data["bots"].items():
+                if is_full_admin(info.get("admin_id")):
+                    continue  # admin botlari: sinov ham, to'lov ham yo'q — ogohlantirish yuborilmaydi
                 if info.get("paid_until"):
                     expiry = datetime.fromisoformat(info["paid_until"])
                     kind = "to'lov"
@@ -28105,7 +28113,9 @@ MINIAPP_HTML = """<!DOCTYPE html>
         html += '<div class="note warn">Hisobda yetarli mablag\\' yo\\'q. Avval botda "💰 Hisob to\\'ldirish" orqali balansni to\\'ldiring.</div>';
       }
     }
-    if (info.has_bot) {
+    if (t.lifetime) {
+      html += '<div class="note">♾ Admin uchun bepul sinov ham, oylik to\\'lov ham yo\\'q — bot umrbod ishlaydi.</div>';
+    } else if (info.has_bot) {
       html += '<div class="note warn">Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to\\'lov qilishingiz kerak (sinov berilmaydi).</div>';
     } else if (t.trial_enabled) {
       html += '<div class="note">🎁 ' + t.trial_days + ' kun bepul sinov beriladi, so\\'ng oylik to\\'lov kerak bo\\'ladi.</div>';
@@ -28123,7 +28133,9 @@ MINIAPP_HTML = """<!DOCTYPE html>
     if (b.charge > 0) {
       html += '<div class="note">💵 Yaratish uchun ' + moneyFmt(b.charge) + ' balansingizdan yechildi.</div>';
     }
-    if (b.skip_trial) {
+    if (b.lifetime) {
+      html += '<div class="note">♾ Admin boti — sinov ham, to\\'lov ham yo\\'q, umrbod ishlaydi.</div>';
+    } else if (b.skip_trial) {
       html += '<div class="note warn">Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to\\'lov qiling ("📁 Botlarim" → "💰 Hozir to\\'lov qilish").</div>';
     } else if (b.trial_enabled) {
       html += '<div class="note">🎁 ' + b.trial_days + ' kunlik bepul sinov boshlandi!</div>';
@@ -29010,6 +29022,7 @@ async def api_create_info(request):
             "short": short_description(key),
             "trial_enabled": bool(trial.get("enabled", True)),
             "trial_days": trial.get("days", TRIAL_DAYS),
+            "lifetime": bool(full_admin),
             "creation_price": cheapest_tariff_price("kino_pro") if (key == "kino_pro" and not full_admin) else 0,
         }
         if key in ("kino_pro",):
@@ -29117,6 +29130,7 @@ async def api_create_bot(request):
             "skip_trial": bool(info.get("skip_trial")),
             "trial_enabled": bool(trial.get("enabled", True)),
             "trial_days": trial.get("days", TRIAL_DAYS),
+            "lifetime": bool(is_full_admin(info.get("admin_id"))),
             "monthly_price": get_bot_tariff(info)["price"],
             "charge": charge,
         },
