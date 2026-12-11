@@ -48,7 +48,7 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5
 # 429 (limit) bo'lsa keyingi modelga o'tiladi — har bir modelning limiti alohida hisoblanadi
 GEMINI_MODELS = [m.strip() for m in os.getenv("GEMINI_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash").split(",") if m.strip()]
 DATA_FILE = os.getenv("DATA_FILE_PATH", "bots_data.json")  # Railway Volume ulasangiz, masalan: /data/bots_data.json
-TRIAL_DAYS = 7
+TRIAL_DAYS = 0   # bepul sinov muddati yo'q: bot faqat to'lovdan keyin ishlaydi
 
 logging.basicConfig(level=logging.INFO)
 
@@ -964,15 +964,12 @@ for _bt in BOT_TYPES:
         continue
     data["type_prices"].setdefault(_bt, data["other_bot_price"])
 
-# Har bir bot turi uchun: bepul sinov muddati bormi yoki darhol pullikmi (admin sozlaydi)
-# {bot_type: {"enabled": bool, "days": int}}
+# Bepul sinov butunlay olib tashlangan (bazadagi eski sozlamalar e'tiborga olinmaydi)
 data.setdefault("bot_type_trial", {})
-for _bt in BOT_TYPES:
-    data["bot_type_trial"].setdefault(_bt, {"enabled": True, "days": TRIAL_DAYS})
 
 
 def get_trial_config(bot_type: str) -> dict:
-    return data["bot_type_trial"].get(bot_type, {"enabled": True, "days": TRIAL_DAYS})
+    return {"enabled": False, "days": 0}
 
 
 # 🧩 BOTLAR MENYUSI (bot turlari katalogi) ----------------------------------------------
@@ -1187,9 +1184,8 @@ TEXT_REGISTRY = {
         "vars": {
             "tariff_lines": "Kino BOT tariflari ro'yxati (avtomatik)",
             "other_lines": "Boshqa bot turlari narxlari (avtomatik)",
-            "trial_days": "Bepul sinov kunlari soni",
         },
-        "sample": {"tariff_lines": "💠 Standart — 77 770 so'm/oy", "other_lines": "💠 🛒 Savdo bot — 50 000 so'm/oy", "trial_days": 7},
+        "sample": {"tariff_lines": "💠 Standart — 77 770 so'm/oy", "other_lines": "💠 🛒 Savdo bot — 50 000 so'm/oy"},
         "text": """🤖 <b>Bot Creator</b> — Telegram botlar yaratish uchun qulay platforma
 
 Bu platforma orqali siz hech qanday kod yozmasdan o'z Telegram botlaringizni tez va oson yaratishingiz, ularni tahrirlashingiz hamda boshqarishingiz mumkin.
@@ -1207,14 +1203,14 @@ Bu platforma orqali siz hech qanday kod yozmasdan o'z Telegram botlaringizni tez
 💳 <b>Boshqa bot turlari:</b>
 {other_lines}
 
-🎁 Har bir bot uchun {trial_days} kunlik BEPUL sinov muddati bor!
+💰 Bot faqat to'lov qilingandan keyin ishlaydi.
 
 Pastdagi menyudan foydalaning 👇""",
     },
     "guide": {
         "title": "📖 Qo'llanma",
-        "vars": {"trial_days": "Bepul sinov kunlari soni"},
-        "sample": {"trial_days": 7},
+        "vars": {},
+        "sample": {},
         "text": """📖 <b>Bot yaratish bo'yicha qo'llanma:</b>
 
 1️⃣ @BotFather botiga kiring va /newbot buyrug'ini yuboring. So'ng bot uchun nom va username kiriting. Bot yaratilib, sizga TOKEN beriladi, uni nusxalab oling.
@@ -1225,7 +1221,7 @@ Pastdagi menyudan foydalaning 👇""",
 
 4️⃣ @BotFather tomonidan berilgan TOKEN ni botga yuboring. Agar «✅ ... ishga tushdi» xabari chiqsa, botingiz muvaffaqiyatli yaratilgan hisoblanadi.
 
-🎁 Har bir bot uchun {trial_days} kunlik BEPUL sinov muddati bor! Sinov tugagach, «💰 Hisob to'ldirish» orqali balansni to'ldirib, botingizni faollashtiring.
+💰 Bot faqat to'lov qilingandan keyin ishlaydi: «💰 Hisob to'ldirish» orqali balansni to'ldirib, botingizni faollashtiring.
 
 ❓ Savollaringiz bo'lsa — «📩 Murojaat» tugmasini bosing.""",
 
@@ -1305,21 +1301,21 @@ Do'stingizni shu havola orqali taklif qiling — u botga kirishi bilanoq siz xab
     },
     "support_faq": {
         "title": "❓ Murojaat — Ko'p so'raladigan savollar",
-        "vars": {"trial_days": "Bepul sinov kunlari soni"},
-        "sample": {"trial_days": 7},
+        "vars": {},
+        "sample": {},
         "text": """❓ <b>KO'P SO'RALADIGAN SAVOLLAR</b>
 
 <blockquote expandable><b>1. Bot tokenini qanday olaman?</b>
 Telegramda @BotFather ga kiring → /newbot yuboring → bot nomi va username kiriting → berilgan TOKENni nusxalab, «🤖 Bot yaratish» orqali shu botga yuboring.
 
 <b>2. Bot yaratish qancha turadi?</b>
-Ikkita alohida to'lov bor. Birinchisi — bot yaratish (bir martalik): birinchi botingiz (qaysi shablon bo'lsa ham) bepul, keyingilari shablonga qarab to'lanadi (Kino eng qimmati). Ikkinchisi — oylik tarif, u ixtiyoriy: tanlamasangiz bot {trial_days} kun bepul ishlaydi, shundan so'ng tarif kerak bo'ladi. Aniq narxlarni «📖 Qo'llanma» → «3. Tariflar, to'lov va obunalar» bo'limidan ko'rasiz.
+Ikkita alohida to'lov bor. Birinchisi — bot yaratish (bir martalik): birinchi botingiz (qaysi shablon bo'lsa ham) bepul, keyingilari shablonga qarab to'lanadi (Kino eng qimmati). Ikkinchisi — oylik tarif, u majburiy: to'lov qilinmaguncha bot ishlamaydi. Aniq narxlarni «📖 Qo'llanma» → «3. Tariflar, to'lov va obunalar» bo'limidan ko'rasiz.
 
 <b>3. Boshqaruv paneli (Web Studio) qayerda?</b>
 «📁 Botlarim» → botingizni tanlang → «⚡ Boshqaruv (Web Studio)». Kino botlarda o'z botingizga kirib /admin yuborish ham mumkin.
 
 <b>4. Muddat tugasa nima bo'ladi?</b>
-Bepul sinov yoki oylik to'lov muddati tugagach bot vaqtincha ishlamay qoladi. Davom ettirish uchun hisobni to'ldirib tarif to'lovini amalga oshiring yoki operatorga yozing. Muddat tugashiga 1 kun qolganda bot sizni ogohlantiradi.
+To'lov qilinmagan yoki oylik to'lov muddati tugagan bot ishlamaydi. Davom ettirish uchun hisobni to'ldirib tarif to'lovini amalga oshiring yoki operatorga yozing. Muddat tugashiga 1 kun qolganda bot sizni ogohlantiradi.
 
 <b>5. Hisobni qanday to'ldiraman?</b>
 «💰 Hisob to'ldirish» tugmasini bosing, summani kiriting va mavjud to'lov tizimlaridan birini tanlang (Payme, Click yoki ⭐ Stars).</blockquote>
@@ -1399,7 +1395,8 @@ def _render_text(tpl: str, kw: dict) -> str:
 def T(key: str, **kw) -> str:
     """Bot Creator matnini qaytaradi: admin tahrirlagan bo'lsa o'sha, bo'lmasa koddagi standart matn."""
     default = TEXT_REGISTRY[key]["text"]
-    if text_is_edited(key):
+    # eski tahrirlangan matnda bepul sinov o'zgaruvchisi bo'lsa — yangi standart matn chiqadi
+    if text_is_edited(key) and "{trial_days}" not in data["custom_texts"][key]:
         try:
             out = _render_text(data["custom_texts"][key], kw)
             if _html_problem(out) is None:
@@ -2724,7 +2721,7 @@ async def check_active(event, info: dict, admin_id: int) -> bool:
             )
         else:
             text = (
-                f"⏳ <b>Bepul sinov muddati tugadi.</b>\n\n"
+                f"⛔ <b>Bot uchun to'lov qilinmagan.</b>\n\n"
                 f"Ushbu bot ({BOT_TYPES.get(info['type'])}) tarifi: {tariff['name']} — <b>{amount:,} so'm/oy</b>.\n\n"
                 "To'lovni amalga oshirish uchun administrator bilan bog'laning."
             )
@@ -3263,7 +3260,7 @@ def setup_platform_bot(dp: Dispatcher):
             ["➕ Hisob qo'shish", "➖ Hisob ayirish"],
             ["🧾 Hisob tarixi", "💵 Narxlar"],
             ["💳 To'lov tizimlar", "⭐ Stars kursi"],
-            ["👥 Hamkor-adminlar", "🎁 Sinov/Pullik"],
+            ["👥 Hamkor-adminlar"],
             ["📢 Majburiy obuna", "🧩 BOTLAR menyusi"],
             ["🎟 Promo-kodlar", "🚫 Bloklanganlar"],
             ["🏆 Top referal", "🔝 TOP faol"],
@@ -3644,9 +3641,8 @@ def setup_platform_bot(dp: Dispatcher):
                 "1️⃣ <b>Bot yaratish</b> — bir martalik\n"
                 "🔗 Birinchi botingiz (qaysi shablon bo'lsa ham) bepul\n"
                 "💳 Qolganlari shablonga qarab to'lanadi (Kino eng qimmati)\n\n"
-                f"2️⃣ <b>Oylik tarif</b> — ixtiyoriy\n"
-                f"⏳ Tanlamasangiz bot {TRIAL_DAYS} kun bepul ishlaydi\n"
-                f"📊 {TRIAL_DAYS} kundan so'ng tarif kerak bo'ladi\n"
+                f"2️⃣ <b>Oylik tarif</b> — majburiy\n"
+                "⏳ To'lov qilinmaguncha bot ishlamaydi\n"
                 "🎯 Har bir shablonning o'z tarif zinapoyasi bor — funksiyasiga mos narxlangan\n"
                 "👥 Tarif qanchalik yuqori bo'lsa, kunlik foydalanuvchi limiti shuncha katta\n\n"
                 "👛 <b>To'lov:</b> Payme yoki Click orqali balansni to'ldirasiz. Mablag' hamyoningizda saqlanadi va kerak bo'lganda ishlatiladi."
@@ -3765,7 +3761,7 @@ def setup_platform_bot(dp: Dispatcher):
             "💎 <b>Tariflar</b>\n\n"
             f"🎬 <b>Kino BOT tariflari:</b>\n{pro_lines}\n\n"
             f"🤖 <b>Boshqa bot turlari:</b>\n{other_lines}\n\n"
-            f"🎁 Har bir bot uchun {TRIAL_DAYS} kunlik BEPUL sinov muddati bor!"
+            "💰 Bot faqat to'lov qilingandan keyin ishlaydi."
         )
         await guide_edit(callback, text, InlineKeyboardMarkup(inline_keyboard=[guide_all_btn()]))
         await callback.answer()
@@ -4803,7 +4799,7 @@ def setup_platform_bot(dp: Dispatcher):
         if trial_cfg.get("enabled", True):
             trial_line = f"🎁 Bepul sinov muddati: {trial_cfg.get('days', TRIAL_DAYS)} kun"
         else:
-            trial_line = "💰 Bepul sinov yo'q — bot yaratilgach darhol to'lov talab qilinadi"
+            trial_line = "💰 Bot faqat to'lov qilingandan keyin ishlaydi"
         if bot_type == "kino_pro":
             create_price_line = f"💵 Yaratish narxi: {cheapest_tariff_price():,} so'm"
         else:
@@ -4980,11 +4976,11 @@ def setup_platform_bot(dp: Dispatcher):
             price_note = f"💰 Oylik narx: {tariff['price']:,} so'm/oy\n"
             trial_cfg = get_trial_config(bot_type)
             if info.get("skip_trial"):
-                trial_note = "💰 Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to'lov qiling.\n"
+                trial_note = "💰 Bot ishlashi uchun to'lov qiling.\n"
             elif trial_cfg.get("enabled", True):
                 trial_note = f"🎁 {trial_cfg.get('days', TRIAL_DAYS)} kunlik bepul sinov boshlandi!\n"
             else:
-                trial_note = "💰 Bu bot turi uchun sinov yo'q — foydalanish uchun darhol to'lov qiling.\n"
+                trial_note = "💰 Bot ishlashi uchun to'lov qiling.\n"
             go_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🤖 Botga o'tish", url=f"https://t.me/{me.username}")]]) if me.username else None
             await message.answer(
                 f"✅ {BOT_TYPES[bot_type]} ishga tushdi: <b>{me.first_name}</b>\n\n"
@@ -5033,11 +5029,11 @@ def setup_platform_bot(dp: Dispatcher):
         tariff = get_tariff(tariff_id, bot_type)
         trial_cfg = get_trial_config(bot_type)
         if info.get("skip_trial"):
-            trial_note = "💰 Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to'lov qiling.\n"
+            trial_note = "💰 Bot ishlashi uchun to'lov qiling.\n"
         elif trial_cfg.get("enabled", True):
             trial_note = f"🎁 {trial_cfg.get('days', TRIAL_DAYS)} kunlik bepul sinov boshlandi!\n"
         else:
-            trial_note = "💰 Bu bot turi uchun sinov yo'q — foydalanish uchun darhol to'lov qiling.\n"
+            trial_note = "💰 Bot ishlashi uchun to'lov qiling.\n"
         go_kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🤖 Botga o'tish", url=f"https://t.me/{bot_username}")]]) if bot_username else None
         charge_note = f"💵 Yaratish uchun {creation_charge:,} so'm balansingizdan yechildi.\n" if creation_charge else ""
         await callback.message.edit_text(
@@ -6579,44 +6575,6 @@ def setup_platform_bot(dp: Dispatcher):
         save_data()
         await callback.message.edit_text(anim_panel_text(), reply_markup=anim_panel_kb())
         await callback.answer("🗑 Tozalandi.")
-
-    # ---------- Sinov / Pullik sozlamalari (har bir bot turi uchun) ----------
-    def trial_settings_kb():
-        buttons = []
-        for bt, name in BOT_TYPES.items():
-            cfg = get_trial_config(bt)
-            status = (
-                f"🎁 Bepul ({cfg.get('days', TRIAL_DAYS)} kun)"
-                if cfg.get("enabled", True)
-                else "💰 Pullik (sinovsiz)"
-            )
-            buttons.append([InlineKeyboardButton(text=f"{name}: {status}", callback_data=f"trialtoggle_{bt}")])
-        return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-    @dp.message(F.text == "🎁 Sinov/Pullik")
-    async def trial_settings_panel(message: Message):
-        if not is_full_admin(message.from_user.id):
-            return
-        await message.answer(
-            "🎁💰 <b>Sinov / Pullik sozlamalari</b>\n\n"
-            "Har bir bot turi uchun holatni tanlang:\n"
-            "🎁 Bepul — yangi bot shu turdan yaratilganda avval bepul sinov muddati beriladi.\n"
-            "💰 Pullik — sinov yo'q, bot yaratilgach darhol to'lov talab qilinadi (narxi shu turning joriy narxi).\n\n"
-            "Almashtirish uchun tugmani bosing:",
-            reply_markup=trial_settings_kb(),
-        )
-
-    @dp.callback_query(F.data.startswith("trialtoggle_"))
-    async def trial_toggle_cb(callback: CallbackQuery):
-        if not is_full_admin(callback.from_user.id):
-            return
-        bt = callback.data.split("_", 1)[1]
-        cfg = data["bot_type_trial"].setdefault(bt, {"enabled": True, "days": TRIAL_DAYS})
-        cfg["enabled"] = not cfg.get("enabled", True)
-        save_data()
-        await callback.message.edit_reply_markup(reply_markup=trial_settings_kb())
-        new_status = "🎁 Bepul sinov" if cfg["enabled"] else "💰 Pullik (sinovsiz)"
-        await callback.answer(f"✅ {BOT_TYPES.get(bt, bt)}: {new_status}")
 
     def find_bot_by_id(bot_id: int):
         for token, info in data["bots"].items():
@@ -27058,22 +27016,23 @@ async def start_child_bot(token: str, bot_type: str):
     running_bots[token] = task
 
 
-AUTO_DELETE_GRACE_DAYS = 7      # sinov tugagach to'lov bo'lmasa, bot yana shuncha kun saqlanadi, so'ng dasturdan butunlay o'chiriladi (jami 2 hafta)
+AUTO_DELETE_GRACE_DAYS = 14     # to'lov qilinmagan bot shuncha kundan keyin dasturdan butunlay o'chiriladi (2 hafta)
 AUTO_DELETE_AMNESTY_DAYS = 2    # funksiya birinchi yoqilganda muddati allaqachon o'tgan botlarga beriladigan minimal ogohlantirish muddati
 
 
 def _trial_expiry_unpaid(info: dict):
-    """Faqat standart sinovli va hali hech qachon to'lanmagan botlar uchun sinov tugash vaqti, aks holda None.
-    (Platforma adminlari botlari, to'lov qilgan botlar, sinovsiz botlar o'chirilmaydi.)"""
+    """Hali hech qachon to'lanmagan bot uchun hisob boshlanadigan vaqt, aks holda None.
+    Eski botlarga ham sinov bekor qilingan kundan boshlab to'liq muddat beriladi."""
     if is_full_admin(info.get("admin_id")):
         return None
     if info.get("paid_until") or info.get("skip_trial"):
         return None
-    trial_cfg = get_trial_config(info.get("type"))
-    if not trial_cfg.get("enabled", True):
-        return None
+    since = data.get("no_trial_since")
+    if not since:
+        since = data["no_trial_since"] = datetime.now().isoformat()
+        save_data()
     try:
-        return datetime.fromisoformat(info["created_at"]) + timedelta(days=trial_cfg.get("days", TRIAL_DAYS))
+        return max(datetime.fromisoformat(info["created_at"]), datetime.fromisoformat(since))
     except Exception:
         return None
 
@@ -27110,7 +27069,7 @@ async def auto_delete_unpaid_bots():
                 await main_bot.send_message(
                     info["admin_id"],
                     f"⚠️ <b>Botingiz o'chirilish arafasida!</b>\n\n"
-                    f"{BOT_TYPES.get(info['type'])} (<b>{html_escape(str(info.get('name', '')))}</b>) uchun sinov muddati tugagan va to'lov qilinmagan.\n\n"
+                    f"{BOT_TYPES.get(info['type'])} (<b>{html_escape(str(info.get('name', '')))}</b>) uchun to'lov qilinmagan.\n\n"
                     f"⏳ <b>24 soat ichida</b> to'lov qilinmasa, bot barcha ma'lumotlari bilan dasturdan butunlay o'chiriladi.\n\n"
                     f"Davom ettirish uchun: <b>{amount:,} so'm/oy</b>. «💰 Hisob to'ldirish» orqali balansni to'ldiring yoki administrator bilan bog'laning.",
                     reply_markup=contact_admin_kb(),
@@ -27231,7 +27190,7 @@ async def paywall_sweep():
             await main_bot.send_message(
                 info["admin_id"],
                 f"⛔ <b>Botingiz to'xtatildi</b>\n\n{BOT_TYPES.get(info['type'])} (<b>{html_escape(str(info.get('name', '')))}</b>) uchun "
-                f"{'oylik to' + chr(39) + 'lov' if renewal else 'bepul sinov'} muddati tugadi va to'lov qilinmadi — bot hozir hech kimga javob bermaydi.\n\n"
+                f"{'oylik to' + chr(39) + 'lov muddati tugadi' if renewal else 'to' + chr(39) + 'lov qilinmagan'} — bot hozir hech kimga javob bermaydi.\n\n"
                 f"Qayta yoqish: <b>{amount:,} so'm/oy</b>. «🤖 Botlarim» → botni tanlang → «💰 To'lov»."
                 + left,
                 reply_markup=contact_admin_kb(),
@@ -28106,11 +28065,11 @@ MINIAPP_HTML = """<!DOCTYPE html>
       }
     }
     if (info.has_bot) {
-      html += '<div class="note warn">Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to\\'lov qilishingiz kerak (sinov berilmaydi).</div>';
+      html += '<div class="note warn">Bot ishlashi uchun to\\'lov qiling.</div>';
     } else if (t.trial_enabled) {
       html += '<div class="note">🎁 ' + t.trial_days + ' kun bepul sinov beriladi, so\\'ng oylik to\\'lov kerak bo\\'ladi.</div>';
     } else {
-      html += '<div class="note warn">Bu bot turi uchun bepul sinov yo\\'q — darhol to\\'lov talab qilinadi.</div>';
+      html += '<div class="note warn">Bot ishlashi uchun to\\'lov qiling.</div>';
     }
     return html;
   }
@@ -28124,11 +28083,11 @@ MINIAPP_HTML = """<!DOCTYPE html>
       html += '<div class="note">💵 Yaratish uchun ' + moneyFmt(b.charge) + ' balansingizdan yechildi.</div>';
     }
     if (b.skip_trial) {
-      html += '<div class="note warn">Bu sizning birinchi bepul botingiz emas — foydalanish uchun darhol to\\'lov qiling ("📁 Botlarim" → "💰 Hozir to\\'lov qilish").</div>';
+      html += '<div class="note warn">Bot ishlashi uchun to\\'lov qiling ("📁 Botlarim" → "💰 Hozir to\\'lov qilish").</div>';
     } else if (b.trial_enabled) {
       html += '<div class="note">🎁 ' + b.trial_days + ' kunlik bepul sinov boshlandi!</div>';
     } else {
-      html += '<div class="note warn">Bu bot turi uchun sinov yo\\'q — foydalanish uchun darhol to\\'lov qiling.</div>';
+      html += '<div class="note warn">Bot ishlashi uchun to\\'lov qiling.</div>';
     }
     html += '<div class="note">💠 Oylik narx: ' + moneyFmt(b.monthly_price) + '</div>';
     if (b.username) {
@@ -28675,7 +28634,7 @@ html[data-th=dark] .fnav,html[data-th=dark] .tabs{background:rgba(16,22,44,.82)}
 const tg=window.Telegram&&Telegram.WebApp;if(tg){tg.ready();tg.expand();}
 const ID=(tg&&tg.initData)||"";const V=document.getElementById("v");
 const TABS={stats:"📊 Statistika",users:"👥 Foydalanuvchilar",bots:"🤖 Botlar",expiring:"📅 Tugayotgan",tariffs:"💵 Tariflar",bc:"📢 Xabar"};
-Object.assign(TABS,{botmenu:"🧩 BOTLAR menyusi",bal:"💰 Hisob",blocked:"🚫 Bloklanganlar",top:"🏆 Top",pay:"💳 To‘lov tizimlar",stars:"⭐ Stars kursi",partners:"🤝 Hamkorlar",trial:"🎁 Sinov/Pullik",subs:"📢 Majburiy obuna",sys:"⚙️ Tizim",design:"🎨 Dizayn",texts:"📝 Matnlar",promo:"🎟 Promo-kod",hist:"🧾 Tarix"});
+Object.assign(TABS,{botmenu:"🧩 BOTLAR menyusi",bal:"💰 Hisob",blocked:"🚫 Bloklanganlar",top:"🏆 Top",pay:"💳 To‘lov tizimlar",stars:"⭐ Stars kursi",partners:"🤝 Hamkorlar",subs:"📢 Majburiy obuna",sys:"⚙️ Tizim",design:"🎨 Dizayn",texts:"📝 Matnlar",promo:"🎟 Promo-kod",hist:"🧾 Tarix"});
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const n=x=>Number(x||0).toLocaleString("ru-RU").replace(/\\u00a0/g," ");
 async function why403(){try{const w=await (await fetch("/api/admin/whoami?"+new URLSearchParams({initData:ID}))).json();
@@ -34684,8 +34643,7 @@ def _bp_until(info: dict) -> str:
         pu = info.get("paid_until")
         if pu:
             return datetime.fromisoformat(pu).strftime("%d.%m.%Y")
-        days = get_trial_config(info.get("type")).get("days", TRIAL_DAYS)
-        return (datetime.fromisoformat(info["created_at"]) + timedelta(days=days)).strftime("%d.%m.%Y")
+        return "To'lov qilinmagan"
     except Exception:
         return ""
 
