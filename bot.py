@@ -968,11 +968,48 @@ for _bt in BOT_TYPES:
 # {bot_type: {"enabled": bool, "days": int}}
 data.setdefault("bot_type_trial", {})
 for _bt in BOT_TYPES:
-    data["bot_type_trial"].setdefault(_bt, {"enabled": True, "days": TRIAL_DAYS})
+    data["bot_type_trial"].setdefault(_bt, {"enabled": False, "days": TRIAL_DAYS})   # yangi turlarda sinov yo'q
 
 
 def get_trial_config(bot_type: str) -> dict:
-    return data["bot_type_trial"].get(bot_type, {"enabled": True, "days": TRIAL_DAYS})
+    return data["bot_type_trial"].get(bot_type, {"enabled": False, "days": TRIAL_DAYS})
+
+
+# BIR MARTALIK MIGRATSIYA: endi hech bir bot turida bepul sinov yo'q — to'lov qilmagan admin boti ishlamaydi.
+# Hozir davom etayotgan sinovlar (mijozlar allaqachon olgan) tugagunicha saqlanadi: info["trial_until"].
+if not data.get("_no_trial_v1"):
+    _now_mig = datetime.now()
+    for _info in data.get("bots", {}).values():
+        try:
+            if _info.get("paid_until") or _info.get("skip_trial") or _info.get("trial_until"):
+                continue
+            _cfg = data["bot_type_trial"].get(_info.get("type"), {"enabled": True, "days": TRIAL_DAYS})
+            if not _cfg.get("enabled", True):
+                continue
+            _end = datetime.fromisoformat(_info["created_at"]) + timedelta(days=_cfg.get("days", TRIAL_DAYS))
+            if _end > _now_mig:
+                _info["trial_until"] = _end.isoformat()
+        except Exception:
+            pass
+    for _bt in list(data["bot_type_trial"]):
+        data["bot_type_trial"][_bt]["enabled"] = False
+    data["_no_trial_v1"] = True
+
+
+def trial_end(info: dict):
+    """Bepul sinov tugash vaqti (datetime) yoki None — sinov yo'q / berilmagan."""
+    tu = info.get("trial_until")
+    try:
+        if tu:
+            return datetime.fromisoformat(tu)
+        if info.get("skip_trial"):
+            return None
+        cfg = get_trial_config(info.get("type"))
+        if not cfg.get("enabled", True):
+            return None
+        return datetime.fromisoformat(info["created_at"]) + timedelta(days=cfg.get("days", TRIAL_DAYS))
+    except Exception:
+        return None
 
 
 # 🧩 BOTLAR MENYUSI (bot turlari katalogi) ----------------------------------------------
@@ -1837,13 +1874,8 @@ def is_active(info: dict) -> bool:
     paid_until = info.get("paid_until")
     if paid_until and datetime.now() < datetime.fromisoformat(paid_until):
         return True
-    if info.get("skip_trial"):
-        return False  # Bu foydalanuvchining birinchi bepul boti emas — darhol to'lov talab qilinadi
-    trial_cfg = get_trial_config(info.get("type"))
-    if not trial_cfg.get("enabled", True):
-        return False  # Bu bot turi uchun sinov o'chirilgan — darhol to'lov talab qilinadi
-    created = datetime.fromisoformat(info["created_at"])
-    return datetime.now() < created + timedelta(days=trial_cfg.get("days", TRIAL_DAYS))
+    te = trial_end(info)   # sinov yo'q bo'lsa None — to'lov qilmaguncha bot ishlamaydi
+    return te is not None and datetime.now() < te
 
 
 def next_payment_amount(info: dict) -> int:
@@ -4082,10 +4114,9 @@ def setup_platform_bot(dp: Dispatcher):
             if paid_until:
                 expiry = datetime.fromisoformat(paid_until)
             else:
-                trial_cfg = get_trial_config(b.get("type"))
-                if not trial_cfg.get("enabled", True):
+                expiry = trial_end(b)
+                if expiry is None:
                     continue
-                expiry = datetime.fromisoformat(b["created_at"]) + timedelta(days=trial_cfg.get("days", TRIAL_DAYS))
             remaining = expiry - now
             if timedelta(0) <= remaining <= timedelta(days=2):
                 soon.append((b, expiry, remaining))
@@ -5358,10 +5389,9 @@ def setup_platform_bot(dp: Dispatcher):
         if paid_until:
             dt = datetime.fromisoformat(paid_until)
             return format_remaining(dt - now) if dt > now else "Muddati tugagan"
-        trial_cfg = get_trial_config(info.get("type"))
-        if info.get("skip_trial") or not trial_cfg.get("enabled", True):
+        dt = trial_end(info)
+        if dt is None:
             return "To'lov talab qilinadi"
-        dt = datetime.fromisoformat(info["created_at"]) + timedelta(days=trial_cfg.get("days", TRIAL_DAYS))
         return ("Sinov: " + format_remaining(dt - now)) if dt > now else "Sinov tugagan"
 
     def mybots_list_view(uid: int):
@@ -27075,13 +27105,7 @@ def _trial_expiry_unpaid(info: dict):
         return None
     if info.get("paid_until") or info.get("skip_trial"):
         return None
-    trial_cfg = get_trial_config(info.get("type"))
-    if not trial_cfg.get("enabled", True):
-        return None
-    try:
-        return datetime.fromisoformat(info["created_at"]) + timedelta(days=trial_cfg.get("days", TRIAL_DAYS))
-    except Exception:
-        return None
+    return trial_end(info)
 
 
 async def auto_delete_unpaid_bots():
@@ -27175,10 +27199,9 @@ async def trial_warning_loop():
                     expiry = datetime.fromisoformat(info["paid_until"])
                     kind = "to'lov"
                 else:
-                    trial_cfg = get_trial_config(info.get("type"))
-                    if not trial_cfg.get("enabled", True):
-                        continue  # Bu turdagi bot uchun sinov yo'q — ogohlantirish shart emas
-                    expiry = datetime.fromisoformat(info["created_at"]) + timedelta(days=trial_cfg.get("days", TRIAL_DAYS))
+                    expiry = trial_end(info)
+                    if expiry is None:
+                        continue  # sinov yo'q — ogohlantirish shart emas
                     kind = "sinov"
 
                 days_left = (expiry - datetime.now()).total_seconds() / 86400
@@ -29362,10 +29385,9 @@ async def api_admin_expiring(request):
         if paid_until:
             expiry = datetime.fromisoformat(paid_until)
         else:
-            trial_cfg = get_trial_config(b.get("type"))
-            if not trial_cfg.get("enabled", True):
+            expiry = trial_end(b)
+            if expiry is None:
                 continue
-            expiry = datetime.fromisoformat(b["created_at"]) + timedelta(days=trial_cfg.get("days", TRIAL_DAYS))
         remaining = (expiry - now).total_seconds()
         if 0 <= remaining <= 2 * 86400:
             soon.append({"id": b["id"], "name": b["name"], "type": BOT_TYPES.get(b["type"], b["type"]), "owner": b["admin_id"], "seconds_left": int(remaining)})
@@ -31047,10 +31069,8 @@ def kino_days_left(info: dict) -> int:
     try:
         if paid_until:
             end = datetime.fromisoformat(paid_until)
-        elif not info.get("skip_trial"):
-            cfg = get_trial_config(info.get("type"))
-            if cfg.get("enabled", True):
-                end = datetime.fromisoformat(info["created_at"]) + timedelta(days=cfg.get("days", TRIAL_DAYS))
+        else:
+            end = trial_end(info)
     except Exception:
         end = None
     if not end or end <= now:
@@ -34698,8 +34718,8 @@ def _bp_until(info: dict) -> str:
         pu = info.get("paid_until")
         if pu:
             return datetime.fromisoformat(pu).strftime("%d.%m.%Y")
-        days = get_trial_config(info.get("type")).get("days", TRIAL_DAYS)
-        return (datetime.fromisoformat(info["created_at"]) + timedelta(days=days)).strftime("%d.%m.%Y")
+        te = trial_end(info)
+        return te.strftime("%d.%m.%Y") if te else ""
     except Exception:
         return ""
 
