@@ -12687,7 +12687,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         sorted_eps = sorted(int(k) for k in episodes.keys())
         total = len(sorted_eps)
         file_id = episodes.get(str(ep_num))
-        caption = kino_caption(code, series, [f"📁 Qism: {ep_num}/{total}"])
+        caption = kino_short_caption(series, [f"📁 Qism: {ep_num}/{total}"])
         buttons = []
         row = []
         for n in sorted_eps:
@@ -13185,24 +13185,14 @@ def setup_kino_bot(dp: Dispatcher, token: str):
 
     async def deliver_purchased_movie(bot, uid: int, code: str):
         e = info["movies"].get(code)
-        if not e or not e.get("file_id"):
+        if not e or not (e.get("file_id") or e.get("episodes")):
             return
-        caption = kino_caption(code, e)
         try:
             try:
                 await get_bot_username(bot)
             except Exception:
                 pass
-            film_rows = film_buttons_rows(fb_share_link())
-            kb = InlineKeyboardMarkup(inline_keyboard=film_rows) if film_rows else None
-            try:
-                await bot.send_video(uid, e["file_id"], caption=caption, reply_markup=kb,
-                                     protect_content=kino_protect(uid, code))
-            except TelegramBadRequest:
-                if not kb:
-                    raise
-                await bot.send_video(uid, e["file_id"], caption=caption,
-                                     protect_content=kino_protect(uid, code))
+            await send_kino_card(bot, uid, uid, code, e)
         except Exception as ex:
             logging.error(f"Sotib olingan kinoni yuborishda xato: {ex}")
 
@@ -14920,7 +14910,54 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         return True
 
     # ---------- Kinoni yuborish (kod yuborilganda ham, tugma bosilganda ham shu ishlaydi) ----------
-    async def deliver_entry(target: Message, uid: int, code: str, entry: dict):
+    async def send_kino_card(bot, chat_id: int, uid: int, code: str, entry: dict, free_pass: bool = False):
+        """Film chiqishidan oldin: Cover (rasm) + ma'lumotlar + «Filmni ko'rish» tugmasi. Cover yo'q bo'lsa — shu ma'lumotlar matn bo'lib chiqadi."""
+        is_series = entry.get("type") == "series"
+        extra = [f"📁 Qismlar: {len(entry.get('episodes') or {})}"] if is_series else None
+        caption = kino_caption(code, entry, extra)
+        label = "▶️ Serialni ko'rish" if is_series else "▶️ Filmni ko'rish"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+            text=label, callback_data=("kwf_" if free_pass else "kw_") + code)]])
+        protect = kino_protect(uid, code)
+        cover = entry.get("cover")
+        if cover:
+            try:
+                await bot.send_photo(chat_id, cover, caption=caption, reply_markup=kb, protect_content=protect)
+                return
+            except Exception as ex:
+                logging.warning(f"Kino cover kartasi yuborilmadi ({code}): {ex}")
+        await bot.send_message(chat_id, caption, reply_markup=kb, protect_content=protect)
+
+    async def send_film(bot, chat_id: int, uid: int, code: str, entry: dict):
+        """Filmning o'zini yuboradi — tagida faqat film nomi (serialda qism ham)."""
+        try:
+            await get_bot_username(bot)
+        except Exception:
+            pass
+
+        async def _video(file_id, **kw):
+            return await bot.send_video(chat_id, file_id, **kw)
+
+        if entry.get("type") == "series":
+            await send_series_episode(_video, entry, code, 1, uid=uid)
+            return
+        caption = kino_short_caption(entry)
+        film_rows = film_buttons_rows(fb_share_link())
+        full_kb = InlineKeyboardMarkup(inline_keyboard=film_rows) if film_rows else None
+        protect = kino_protect(uid, code)
+        try:
+            await _video(entry["file_id"], caption=caption, reply_markup=full_kb, protect_content=protect)
+        except TelegramBadRequest as ex:
+            if not film_rows:
+                raise
+            # Film tagidagi tugmalardan birining havolasi noto'g'ri bo'lsa ham kino yuborilaveradi
+            logging.warning(f"Film tagidagi tugmalar yuborilmadi: {ex}")
+            await _video(entry["file_id"], caption=caption, protect_content=protect)
+        if uid is not None and not is_admin(info, uid):
+            kino_log_view(info, uid, code)
+            save_data()
+
+    async def deliver_entry(target: Message, uid: int, code: str, entry: dict, free_pass: bool = False, direct: bool = False):
         info["stats"]["requests"] += 1
         info["request_counts"][code] = info["request_counts"].get(code, 0) + 1
         _kino_count_view(info)
@@ -14929,43 +14966,73 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         info["user_activity"][str(uid)] = info["user_activity"].get(str(uid), 0) + 1
         save_data()
 
-        if entry.get("type") == "series":
-            try:
-                await get_bot_username(target.bot)
-            except Exception:
-                pass
-            await send_series_episode(target.answer_video, entry, code, 1, uid=uid)
+        try:
+            await get_bot_username(target.bot)
+        except Exception:
+            pass
+        if direct:   # veb mini appda «Filmni ko'rish» allaqachon bosilgan — karta kerak emas
+            await send_film(target.bot, target.chat.id, uid, code, entry)
         else:
-            caption = kino_caption(code, entry)
-            try:
-                await get_bot_username(target.bot)
-            except Exception:
-                pass
-            film_rows = film_buttons_rows(fb_share_link())
-            full_kb = InlineKeyboardMarkup(inline_keyboard=film_rows) if film_rows else None
-            protect = kino_protect(uid, code)
-            try:
-                await target.answer_video(
-                    entry["file_id"], caption=caption, reply_markup=full_kb, protect_content=protect,
-                )
-            except TelegramBadRequest as ex:
-                if not film_rows:
-                    raise
-                # Film tagidagi tugmalardan birining havolasi noto'g'ri bo'lsa ham kino yuborilaveradi
-                logging.warning(f"Film tagidagi tugmalar yuborilmadi: {ex}")
-                await target.answer_video(
-                    entry["file_id"], caption=caption, protect_content=protect,
-                )
-            if uid is not None and not is_admin(info, uid):
-                kino_log_view(info, uid, code)
-                save_data()
+            await send_kino_card(target.bot, target.chat.id, uid, code, entry, free_pass)
         active_ads = [a for a in info["ads"].values() if a.get("active")]
         if active_ads:
             import random
             ad = random.choice(active_ads)
             await target.answer(f"📣 {ad['text']}")
 
-    async def open_movie(target: Message, uid: int, code: str, free_pass: bool = False):
+    _kw_busy = set()
+
+    @dp.callback_query(F.data.startswith("kw_") | F.data.startswith("kwf_"))
+    async def kino_watch_cb(callback: CallbackQuery):
+        """«Filmni ko'rish» bosildi: karta (cover + ma'lumotlar) o'chadi, film faqat nomi bilan yuboriladi."""
+        if not await kino_guard_cb(callback):
+            return
+        free = callback.data.startswith("kwf_")
+        code = callback.data.split("_", 1)[1]
+        uid = callback.from_user.id
+        entry = info["movies"].get(code)
+        if not entry or entry.get("pending_announce"):
+            await callback.answer("❌ Bunday kontent topilmadi.", show_alert=True)
+            return
+        if not free and is_pro() and info.get("vip_system", True) and kino_is_vip(info, code) and not is_premium_user(uid):
+            await callback.answer("🔒 Bu kontent faqat VIP (Premium) foydalanuvchilar uchun.", show_alert=True)
+            return
+        if (not free and entry.get("access") == "paid" and entry.get("price")
+                and not is_moderator(uid) and not has_purchased(uid, code)):
+            await callback.answer("💰 Bu pullik kino. Kodni yuboring va sotib oling.", show_alert=True)
+            return
+        release_at = entry.get("release_at")
+        if release_at and not is_admin(info, uid):
+            try:
+                if datetime.fromisoformat(release_at) > datetime.now():
+                    await callback.answer("🗓 Bu kontent hali chiqmagan.", show_alert=True)
+                    return
+            except Exception:
+                pass
+        key = (uid, callback.message.message_id)
+        if key in _kw_busy:
+            await callback.answer()
+            return
+        _kw_busy.add(key)
+        try:
+            await callback.answer()
+            try:
+                await send_film(callback.bot, callback.message.chat.id, uid, code, entry)
+            except Exception as ex:
+                logging.error(f"Film yuborilmadi ({code}): {ex}")
+                await callback.message.answer("❌ Kinoni yuborib bo'lmadi. Birozdan so'ng qayta urinib ko'ring.")
+                return
+            try:
+                await callback.message.delete()          # cover va ma'lumotlar o'chadi
+            except Exception:
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+        finally:
+            _kw_busy.discard(key)
+
+    async def open_movie(target: Message, uid: int, code: str, free_pass: bool = False, direct: bool = False):
         """Ro'yxatdagi tugma bosilganda kinoni ochadi. free_pass=True — VIP/pullik tekshiruvisiz (🆕 Yangi kinolar)."""
         entry = info["movies"].get(code)
         if not entry or entry.get("pending_announce"):
@@ -14990,7 +15057,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
                     return
             except Exception:
                 pass
-        await deliver_entry(target, uid, code, entry)
+        await deliver_entry(target, uid, code, entry, free_pass=free_pass, direct=direct)
 
     async def ensure_menu(message: Message, uid: int):
         """Eski foydalanuvchilarga yangi menyuni bir marta yuboradi (ular /start bosmagan bo'lsa ham)."""
@@ -15029,7 +15096,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
                     return "channels"
             from aiogram.types import Chat
             msg = Message(message_id=0, date=datetime.now(), chat=Chat(id=uid, type="private")).as_(b)
-            await open_movie(msg, uid, code)
+            await open_movie(msg, uid, code, direct=True)
             return "ok"
         except Exception as ex:
             logging.warning(f"Veb kino: film yuborilmadi ({uid}, {code}): {ex}")
@@ -31255,6 +31322,15 @@ def kino_auth(request, perm=None, perm_post=None):
     if need and not admin_has_perm(info, uid, need):
         return None, None, None, web.json_response({"error": "no_perm"}, status=403, headers=_NO_STORE)
     return token, info, uid, None
+
+
+def kino_short_caption(e: dict, extra_lines=None) -> str:
+    """Film ochilgandan keyin ko'rinadigan matn: faqat film NOMI (serialda — qism raqami ham)."""
+    title = (e.get("title") or "").strip()
+    t = f"🎬 <b>{html_escape(title)}</b>" if title else "🎬 Kino"
+    if extra_lines:
+        t += "\n" + "\n".join(extra_lines)
+    return t[:1024]
 
 
 def kino_caption(code, e: dict, extra_lines=None) -> str:
