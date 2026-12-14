@@ -12687,7 +12687,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         sorted_eps = sorted(int(k) for k in episodes.keys())
         total = len(sorted_eps)
         file_id = episodes.get(str(ep_num))
-        caption = kino_short_caption(series, [f"📁 Qism: {ep_num}/{total}"])
+        caption = kino_film_caption(code, series, [f"📁 Qism: {ep_num}/{total}"])
         buttons = []
         row = []
         for n in sorted_eps:
@@ -14929,7 +14929,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         await bot.send_message(chat_id, caption, reply_markup=kb, protect_content=protect)
 
     async def send_film(bot, chat_id: int, uid: int, code: str, entry: dict):
-        """Filmning o'zini yuboradi — tagida faqat film nomi (serialda qism ham)."""
+        """Filmning o'zini yuboradi — tagida nom (iqtibosda) va ochib-yopiladigan iqtibosda janr, yil, kod, syujet."""
         try:
             await get_bot_username(bot)
         except Exception:
@@ -14941,7 +14941,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         if entry.get("type") == "series":
             await send_series_episode(_video, entry, code, 1, uid=uid)
             return
-        caption = kino_short_caption(entry)
+        caption = kino_film_caption(code, entry)
         film_rows = film_buttons_rows(fb_share_link())
         full_kb = InlineKeyboardMarkup(inline_keyboard=film_rows) if film_rows else None
         protect = kino_protect(uid, code)
@@ -14984,7 +14984,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
 
     @dp.callback_query(F.data.startswith("kw_") | F.data.startswith("kwf_"))
     async def kino_watch_cb(callback: CallbackQuery):
-        """«Filmni ko'rish» bosildi: karta (cover + ma'lumotlar) o'chadi, film faqat nomi bilan yuboriladi."""
+        """«Filmni ko'rish» bosildi: karta (cover + ma'lumotlar) o'chadi, film yuboriladi (nom + ochib-yopiladigan ma'lumotlar)."""
         if not await kino_guard_cb(callback):
             return
         free = callback.data.startswith("kwf_")
@@ -31324,13 +31324,29 @@ def kino_auth(request, perm=None, perm_post=None):
     return token, info, uid, None
 
 
-def kino_short_caption(e: dict, extra_lines=None) -> str:
-    """Film ochilgandan keyin ko'rinadigan matn: faqat film NOMI (serialda — qism raqami ham)."""
+def kino_film_caption(code, e: dict, extra_lines=None) -> str:
+    """Film (video) tagidagi matn: NOM alohida iqtibosda, janr/yil/kod (va syujet) esa ochib-yopiladigan iqtibosda.
+    Serialda nom bilan birga qism raqami (extra_lines) ham birinchi iqtibosda turadi. Telegram limiti — 1024 belgi."""
     title = (e.get("title") or "").strip()
-    t = f"🎬 <b>{html_escape(title)}</b>" if title else "🎬 Kino"
+    first = f"🎬 <b>{html_escape(title)}</b>" if title else "🎬 Kino"
     if extra_lines:
-        t += "\n" + "\n".join(extra_lines)
-    return t[:1024]
+        first += "\n" + "\n".join(extra_lines)
+    info_lines = []
+    if e.get("genres"):
+        info_lines.append("🏷 Janr: " + html_escape(", ".join(e["genres"])))
+    if e.get("year"):
+        info_lines.append(f"📅 Yil: {e['year']}")
+    info_lines.append(f"🆔 Kod: {code}")
+    info_text = "\n".join(info_lines)
+    desc = (e.get("desc") or "").strip()
+    if desc:
+        room = 1024 - len(re.sub(r"<[^>]*>", "", first)) - len(info_text) - len("\n\n📝 ") - 8
+        if room > 40:
+            if len(desc) > room:   # kesilganda ochiq teg qolib ketmasligi uchun teglar olib tashlanadi
+                desc = html_escape(re.sub(r"<[^>]*>", "", desc))
+                desc = desc[:room].rstrip() + "…"
+            info_text += "\n\n📝 " + desc
+    return f"<blockquote>{first}</blockquote>\n<blockquote expandable>{info_text}</blockquote>"
 
 
 def kino_caption(code, e: dict, extra_lines=None) -> str:
