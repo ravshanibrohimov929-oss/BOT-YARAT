@@ -16,7 +16,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command
 from io import BytesIO
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, MenuButtonWebApp, MenuButtonCommands, BotCommand, BotCommandScopeChat, WebAppInfo, LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, ChatPermissions, MenuButtonWebApp, MenuButtonCommands, BotCommand, BotCommandScopeChat, WebAppInfo, LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -700,7 +700,11 @@ BOT_TYPES = {
     "download": "📥 Yuklovchi bot",
     "subs": "💳 Obuna (pullik kanal) boti",
     "city": "🏙 Shahar qurish o'yini",
+    "channel": "📢 Guruh boshqaruvchi bot",
 }
+
+# Faqat platforma adminlari ko'radigan va yarata oladigan turlar
+ADMIN_ONLY_TYPES = ("channel",)
 
 # 🎬 MEDIA BOT turlari (ichki bot turi o'zgarmaydi: "kino_pro" — barcha kino funksiyalari saqlanadi).
 # Bot yaratishda 8 turdan biri tanlanadi; tanlangan tur info["media_kind"] ga yoziladi va botning
@@ -1116,18 +1120,33 @@ except Exception:
     pass
 
 
-def available_bot_types() -> dict:
+# Yangi «Kanal boshqaruvchi bot» turi bir marta avtomatik menyuga qo'shiladi
+if "channel" not in data["bot_menu"] and not data.get("_mc_menu_added"):
+    data["bot_menu"]["channel"] = {"name": BOT_TYPES["channel"], "enabled": True}
+    data["_mc_menu_added"] = True
+    save_data()
+
+
+# Avvalgi «Kanal boshqaruvchi» nomi bazaga yozilib qolgan bo'lsa — yangilaymiz
+if data["bot_menu"].get("channel", {}).get("name") == "📢 Kanal boshqaruvchi bot":
+    data["bot_menu"]["channel"]["name"] = BOT_TYPES["channel"]
+    save_data()
+
+
+def available_bot_types(uid: int = None) -> dict:
     """Foydalanuvchilarga ko'rinadigan bot turlari: menyuga qo'shilgan VA yoqilgan turlar."""
     result = {}
     for bt in BOT_TYPES:
         entry = data["bot_menu"].get(bt)
+        if bt in ADMIN_ONLY_TYPES and not (uid is not None and is_full_admin(uid)):
+            continue
         if entry and entry.get("enabled", True) and bt not in MENU_HIDDEN_TYPES:
             result[bt] = entry.get("name") or BOT_TYPES.get(bt, bt)
     return result
 
 
-def is_type_available(bot_type: str) -> bool:
-    return bot_type in available_bot_types()
+def is_type_available(bot_type: str, uid: int = None) -> bool:
+    return bot_type in available_bot_types(uid)
 
 # RAVSHAN BUILDER BOTning to'liq nusxalari (klonlari) shu yerda ro'yxatga olinadi.
 # Har biri: {"token": "...", "username": "...", "created_at": "..."}
@@ -1772,6 +1791,11 @@ def tariff_card_text(tid: str, t: dict) -> str:
 
 # Har bir bot turi uchun tavsif (bot yaratish oynasida ko'rsatiladi)
 BOT_DESCRIPTIONS = {
+    "channel": (
+        "<i>Guruhingizni botga yozib boshqaring. Faqat admin uchun.</i>\n\n"
+        "📤 Xabar tashlash, ⏰ rejalashtirish, ✏️ tahrirlash, 🗑 o'chirish, 📌 qadash, 📊 so'rovnoma, "
+        "guruh nomi va tavsifini o'zgartirish, a'zoni bloklash va yozishni taqiqlash."
+    ),
     "city": (
         "<i>Telegram ichida shahar qurish o'yini: o'yinchi o'z shahrini quradi, binolarni yangilaydi, daromad yig'adi va reytingda raqobatlashadi.</i>\n\n"
         "🏗 15 xil bino (uy, ferma, maktab, bank, zavod, stadion...), 🌆 izometrik 3D ko'rinish, 🚗 harakatlanuvchi mashinalar, "
@@ -2945,13 +2969,13 @@ def setup_subscription_handlers(dp: Dispatcher, token: str, admin_id: int):
 
 
 # ---------- Bosh (creator) bot — XALQ UCHUN OMMAVIY ----------
-def types_kb():
+def types_kb(uid: int = None):
     # "stars" endi platformada mavjud emas — kino_pro yagona kino turi.
     # (Eski oddiy kino botlar startup vaqtida avtomatik kino_pro ga ko'chiriladi.)
     # Har bir qatorda 2 tadan bot turi (oxirgisi toq bo'lsa, yolg'iz qatorda qoladi)
     items = [
         InlineKeyboardButton(text=name, callback_data=f"type_{key}")
-        for key, name in available_bot_types().items()
+        for key, name in available_bot_types(uid).items()
     ]
     buttons = [items[i:i + 2] for i in range(0, len(items), 2)]
     return InlineKeyboardMarkup(inline_keyboard=buttons)
@@ -3193,7 +3217,7 @@ def setup_platform_bot(dp: Dispatcher):
             for _row in main_menu_kb(_u).keyboard:
                 for _b in _row:
                     _btn_seen_add(_btn_key(_b.text), _seed_seen)
-        for _row in types_kb().inline_keyboard:
+        for _row in types_kb(ADMIN_ID).inline_keyboard:
             for _b in _row:
                 _btn_seen_add(_btn_key(_b.text), _seed_seen)
         del _seed_seen[300:]
@@ -3269,7 +3293,7 @@ def setup_platform_bot(dp: Dispatcher):
         if not await require_subscription(message, platform_info(), ADMIN_ID):
             return
         if len(args) > 1 and args[1] == "newbot":
-            await message.answer(T("choose_type"), reply_markup=types_kb())
+            await message.answer(T("choose_type"), reply_markup=types_kb(message.from_user.id))
             return
         await show_platform_main_menu(message)
 
@@ -3764,7 +3788,7 @@ def setup_platform_bot(dp: Dispatcher):
     @dp.callback_query(F.data == "guide_create")
     async def guide_create_cb(callback: CallbackQuery, state: FSMContext):
         await state.clear()
-        await callback.message.edit_text(T("choose_type"), reply_markup=types_kb())
+        await callback.message.edit_text(T("choose_type"), reply_markup=types_kb(callback.from_user.id))
         await callback.answer()
 
     @dp.callback_query(F.data == "guide_mybots")
@@ -3829,9 +3853,9 @@ def setup_platform_bot(dp: Dispatcher):
     async def nudge_continue_cb(callback: CallbackQuery, state: FSMContext):
         await state.clear()
         try:
-            await callback.message.edit_text(T("choose_type"), reply_markup=types_kb())
+            await callback.message.edit_text(T("choose_type"), reply_markup=types_kb(callback.from_user.id))
         except TelegramBadRequest:
-            await callback.message.answer(T("choose_type"), reply_markup=types_kb())
+            await callback.message.answer(T("choose_type"), reply_markup=types_kb(callback.from_user.id))
         await callback.answer()
 
     # ---------- 💬 Murojaat (Yordam markazi) ----------
@@ -4856,7 +4880,7 @@ def setup_platform_bot(dp: Dispatcher):
         if bot_type == "kino_pro":
             buttons.append([InlineKeyboardButton(text=f"✅ Bot yaratish — {cheapest_tariff_price():,} so'm", callback_data=f"createbot_{bot_type}")])
         else:
-            if not get_trial_config(bot_type).get("enabled", True):
+            if bot_type not in ADMIN_ONLY_TYPES and not get_trial_config(bot_type).get("enabled", True):
                 _p = data["type_prices"].get(bot_type, data.get("other_bot_price", DEFAULT_OTHER_BOT_PRICE))
                 buttons.append([InlineKeyboardButton(text=f"✅ Bot yaratish — {_p:,} so'm/oy", callback_data=f"createbot_{bot_type}")])
             else:
@@ -4875,11 +4899,11 @@ def setup_platform_bot(dp: Dispatcher):
     @dp.message(F.text == "🤖 Bot yaratish")
     async def newbot_start(message: Message, state: FSMContext):
         await state.clear()
-        await message.answer(T("choose_type"), reply_markup=types_kb())
+        await message.answer(T("choose_type"), reply_markup=types_kb(message.from_user.id))
 
     @dp.callback_query(F.data == "backtotypes")
     async def back_to_types_cb(callback: CallbackQuery):
-        await callback.message.edit_text(T("choose_type"), reply_markup=types_kb())
+        await callback.message.edit_text(T("choose_type"), reply_markup=types_kb(callback.from_user.id))
         await callback.answer()
 
     def media_kinds_kb():
@@ -4892,7 +4916,7 @@ def setup_platform_bot(dp: Dispatcher):
     @dp.callback_query(F.data.startswith("type_"))
     async def newbot_type(callback: CallbackQuery, state: FSMContext):
         bot_type = callback.data.split("_", 1)[1]
-        if not is_type_available(bot_type):
+        if not is_type_available(bot_type, callback.from_user.id):
             await callback.answer("⛔ Bu bot turi hozircha mavjud emas.", show_alert=True)
             return
         if bot_type == "kino_pro":
@@ -4921,7 +4945,7 @@ def setup_platform_bot(dp: Dispatcher):
     @dp.callback_query(F.data.startswith("backtotype_"))
     async def back_to_type_cb(callback: CallbackQuery):
         bot_type = callback.data.split("_", 1)[1]
-        if not is_type_available(bot_type):
+        if not is_type_available(bot_type, callback.from_user.id):
             await callback.answer("⛔ Bu bot turi hozircha mavjud emas.", show_alert=True)
             return
         await callback.message.edit_text(type_detail_text(bot_type, callback.from_user.id), reply_markup=type_detail_kb(bot_type))
@@ -4965,7 +4989,7 @@ def setup_platform_bot(dp: Dispatcher):
     @dp.callback_query(F.data.startswith("createbot_"))
     async def createbot_cb(callback: CallbackQuery, state: FSMContext):
         bot_type = callback.data.split("_", 1)[1]
-        if not is_type_available(bot_type):
+        if not is_type_available(bot_type, callback.from_user.id):
             await state.clear()
             await callback.answer("⛔ Bu bot turi hozircha mavjud emas.", show_alert=True)
             return
@@ -5001,7 +5025,7 @@ def setup_platform_bot(dp: Dispatcher):
             await message.answer("Xatolik: qaytadan \"🤖 Bot yaratish\" bosing.")
             await state.clear()
             return
-        if not is_type_available(bot_type):
+        if not is_type_available(bot_type, message.from_user.id):
             await message.answer("⛔ Bu bot turi hozircha mavjud emas.")
             await state.clear()
             return
@@ -5025,7 +5049,8 @@ def setup_platform_bot(dp: Dispatcher):
                 f"✅ {BOT_TYPES[bot_type]} ishga tushdi: <b>{me.first_name}</b>\n\n"
                 f"{price_note}"
                 f"{trial_note}"
-                "Majburiy obuna qo'shish uchun o'sha botga /channels yozing.",
+                + ("Endi botni guruhingizga admin qiling va botga /start yozing." if bot_type == "channel"
+                   else "Majburiy obuna qo'shish uchun o'sha botga /channels yozing."),
                 reply_markup=go_kb,
             )
             await state.clear()
@@ -5494,7 +5519,7 @@ def setup_platform_bot(dp: Dispatcher):
     @dp.callback_query(F.data == "mb_new")
     async def mb_new_cb(callback: CallbackQuery, state: FSMContext):
         await state.clear()
-        rows = list(types_kb().inline_keyboard) + [[InlineKeyboardButton(text="◀️ Orqaga", callback_data="mb_list")]]
+        rows = list(types_kb(callback.from_user.id).inline_keyboard) + [[InlineKeyboardButton(text="◀️ Orqaga", callback_data="mb_list")]]
         await mb_edit(callback, T("choose_type"), InlineKeyboardMarkup(inline_keyboard=rows))
 
     @dp.callback_query(F.data.regexp(r"^mb_\d+$"))
@@ -27431,7 +27456,557 @@ def setup_paqildoq2_bot(dp: Dispatcher, token: str):
 # ===================== /PAQILDOQ BOT =====================
 
 
+# ===================== 📢 KANAL BOSHQARUVCHI BOT (faqat platforma admini) =====================
+# Bot kanalga admin qilinadi. Bot egasi botga shaxsiy chatda yozadi — bot kanalda bajaradi.
+# Har bir amal oldin tasdiqlanadi. Boshqa hech kim botni ishlata olmaydi.
+_MC_TZ = timezone(timedelta(hours=5))          # Toshkent vaqti
+_MC_LOOPS = {}
+_MC_PENDING = {}                               # (token, uid) -> tasdiq kutayotgan amal
+_MC_ALBUMS = {}                                # (token, media_group_id) -> [message_id, ...]
+
+MC_HELP = (
+    "📢 <b>Guruh boshqaruvchi</b>\n\n"
+    "<b>Ulash:</b> meni guruhga <b>admin</b> qiling (xabar o'chirish, bloklash, qadash, "
+    "ma'lumot o'zgartirish huquqlari bilan). Chiqmasa, guruhning o'ziga /ulash yozing.\n\n"
+    "<b>Xabar:</b> menga matn, rasm, video yoki fayl yuboring — tasdiqlang, guruhga tashlayman.\n\n"
+    "<b>Oddiy so'z bilan</b> (Gemini kaliti bo'lsa):\n"
+    "• «Yangi yil bilan tabriklab xabar yoz»\n"
+    "• «Guruh nomini Ravshan News qil»\n"
+    "• «Ertaga 9:00 da yig'ilish bor deb e'lon qil»\n\n"
+    "<b>Buyruqlar:</b>\n"
+    "/guruhlar — ulangan guruhlar\n"
+    "/tahrir havola yangi matn (faqat bot yozgan xabar)\n"
+    "/ochir havola\n"
+    "/pin havola · /unpin\n"
+    "/ban @user · /unban @user\n"
+    "/mute @user 30 (daqiqa) · /unmute @user\n"
+    "/nom yangi nom\n"
+    "/tavsif yangi tavsif\n"
+    "/sorov Savol | A | B\n"
+    "/reja — rejadagi postlar\n"
+    "/stat — a'zolar soni"
+)
+
+
+def mc_channels(info: dict) -> dict:
+    return info.setdefault("mc_channels", {})
+
+
+def mc_current(info: dict):
+    """Tanlangan kanal ID (str) yoki None."""
+    chs = mc_channels(info)
+    cur = info.get("mc_current")
+    if cur in chs:
+        return cur
+    return next(iter(chs), None)
+
+
+def mc_parse_link(link: str):
+    """t.me havolasi yoki post raqami -> (chat_ref | None, message_id) yoki None."""
+    s = (link or "").strip()
+    if s.isdigit():
+        return None, int(s)
+    m = re.match(r"^(?:https?://)?t\.me/c/(\d+)/(?:\d+/)?(\d+)/?(?:\?.*)?$", s)
+    if m:
+        return f"-100{m.group(1)}", int(m.group(2))
+    m = re.match(r"^(?:https?://)?t\.me/([A-Za-z][A-Za-z0-9_]{3,})/(\d+)/?(?:\?.*)?$", s)
+    if m:
+        return "@" + m.group(1), int(m.group(2))
+    return None
+
+
+def mc_target(info: dict, link: str):
+    """Havola faqat ULANGAN kanalga tegishli bo'lsa qabul qilinadi -> (chat_id_str, message_id)."""
+    parsed = mc_parse_link(link)
+    if not parsed:
+        return None
+    ref, mid = parsed
+    if ref is None:
+        cid = mc_current(info)
+        return (cid, mid) if cid else None
+    for cid, ch in mc_channels(info).items():
+        if ref == cid or (ch.get("username") and ref.lower() == "@" + ch["username"].lower()):
+            return cid, mid
+    return None
+
+
+def mc_parse_time(s: str):
+    """'YYYY-MM-DD HH:MM' yoki 'HH:MM' (Toshkent) -> datetime yoki None."""
+    s = (s or "").strip()
+    now = datetime.now(_MC_TZ)
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M").replace(tzinfo=_MC_TZ)
+    except ValueError:
+        pass
+    try:
+        t = datetime.strptime(s, "%H:%M")
+    except ValueError:
+        return None
+    dt = now.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
+    return dt if dt > now else dt + timedelta(days=1)
+
+
+async def mc_execute(bot: Bot, info: dict, act: dict) -> str:
+    """Tasdiqlangan amalni kanalda bajaradi, natija matnini qaytaradi."""
+    cid = int(act["chat"])
+    kind = act["kind"]
+    if kind in ("copy", "text"):
+        if kind == "text":
+            sent = await bot.send_message(cid, act["text"], parse_mode=None)
+            mid = sent.message_id
+        elif len(act["mids"]) > 1:
+            res = await bot.copy_messages(cid, act["from_chat"], sorted(act["mids"]))
+            mid = res[0].message_id
+        else:
+            res = await bot.copy_message(cid, act["from_chat"], act["mids"][0])
+            mid = res.message_id
+        if act.get("pin"):
+            await bot.pin_chat_message(cid, mid)
+        ch = mc_channels(info).get(str(cid), {})
+        link = (f"https://t.me/{ch['username']}/{mid}" if ch.get("username")
+                else f"https://t.me/c/{str(cid)[4:]}/{mid}")
+        return f"✅ Joylandi: {link}"
+    if kind == "edit":
+        try:
+            await bot.edit_message_text(act["text"], chat_id=cid, message_id=act["mid"], parse_mode=None)
+        except TelegramBadRequest as e:
+            if "no text in the message" not in str(e).lower():
+                raise
+            await bot.edit_message_caption(chat_id=cid, message_id=act["mid"], caption=act["text"], parse_mode=None)
+        return "✅ Tahrirlandi."
+    if kind == "delete":
+        await bot.delete_message(cid, act["mid"])
+        return "✅ O'chirildi."
+    if kind == "pin":
+        await bot.pin_chat_message(cid, act["mid"])
+        return "✅ Qadaldi."
+    if kind == "unpin":
+        await bot.unpin_chat_message(cid)
+        return "✅ Qadalgan post olindi."
+    if kind == "title":
+        await bot.set_chat_title(cid, act["text"][:128])
+        return "✅ Guruh nomi o'zgartirildi."
+    if kind == "desc":
+        await bot.set_chat_description(cid, act["text"][:255])
+        return "✅ Guruh tavsifi o'zgartirildi."
+    if kind in ("ban", "unban", "mute", "unmute"):
+        who = act["user_id"]
+        if kind == "ban":
+            await bot.ban_chat_member(cid, who)
+            return "✅ Guruhdan chiqarildi va bloklandi."
+        if kind == "unban":
+            await bot.unban_chat_member(cid, who, only_if_banned=True)
+            return "✅ Blokdan chiqarildi."
+        if kind == "mute":
+            await bot.restrict_chat_member(
+                cid, who, ChatPermissions(can_send_messages=False),
+                until_date=datetime.now(timezone.utc) + timedelta(minutes=act["minutes"]))
+            return f"✅ {act['minutes']} daqiqaga yozish taqiqlandi."
+        perms = (await bot.get_chat(cid)).permissions      # guruhning umumiy ruxsatlari qaytariladi
+        await bot.restrict_chat_member(cid, who, perms, use_independent_chat_permissions=True)
+        return "✅ Yozishga ruxsat berildi."
+    if kind == "poll":
+        await bot.send_poll(cid, act["question"][:300], [o[:100] for o in act["options"][:10]])
+        return "✅ So'rovnoma joylandi."
+    return "❌ Noma'lum amal."
+
+
+def mc_preview(info: dict, act: dict) -> str:
+    title = html_escape(mc_channels(info).get(act["chat"], {}).get("title", "?"))
+    kind = act["kind"]
+    names = {"copy": "Post joylash", "text": "Post joylash", "edit": "Postni tahrirlash",
+             "delete": "Postni O'CHIRISH", "pin": "Postni qadash", "unpin": "Qadalganni olish",
+             "title": "Nomni o'zgartirish", "desc": "Tavsifni o'zgartirish", "poll": "So'rovnoma",
+             "ban": "A'zoni BLOKLASH", "unban": "Blokdan chiqarish", "mute": "Yozishni taqiqlash",
+             "unmute": "Yozishga ruxsat"}
+    out = f"📢 <b>{title}</b>\n{names[kind]}"
+    if act.get("mid"):
+        out += f" (post №{act['mid']})"
+    if act.get("text"):
+        out += f"\n\n{html_escape(act['text'][:3000])}"
+    if kind == "poll":
+        out += "\n\n" + html_escape(act["question"]) + "".join(f"\n• {html_escape(o)}" for o in act["options"])
+    if act.get("user_id"):
+        out += f"\n👤 {html_escape(act['who'])}"
+        if kind == "mute":
+            out += f" — {act['minutes']} daqiqa"
+    if act.get("when"):
+        out += f"\n\n⏰ Vaqti: {act['when']} (Toshkent)"
+    return out + "\n\nTasdiqlaysizmi?"
+
+
+def mc_confirm_kb(act: dict) -> InlineKeyboardMarkup:
+    key = act["key"]
+    rows = [[InlineKeyboardButton(text="✅ Ha, bajar", callback_data=f"mc_ok_{key}")]]
+    if act["kind"] in ("copy", "text") and not act.get("when"):
+        rows.append([InlineKeyboardButton(text="📌 Joylab, qadash", callback_data=f"mc_okpin_{key}")])
+        rows.append([InlineKeyboardButton(text="⏰ Rejalashtirish", callback_data=f"mc_later_{key}")])
+    rows.append([InlineKeyboardButton(text="❌ Bekor qilish", callback_data=f"mc_no_{key}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def mc_ai_intent(text: str) -> dict:
+    now = datetime.now(_MC_TZ).strftime("%Y-%m-%d %H:%M (%A)")
+    prompt = (
+        "Sen Telegram guruh yordamchisisan. Guruh adminining xabarini JSON amalga aylantir. "
+        f"Hozirgi Toshkent vaqti: {now}.\n"
+        "Maydonlar: action (post|edit|delete|pin|unpin|title|desc|poll|ban|unban|mute|unmute|unclear), "
+        "user (a'zoning @username yoki ID raqami), minutes (mute muddati, daqiqada), "
+        "text (post matni, yangi nom yoki tavsif), link (xabardagi t.me havolasi yoki post raqami), "
+        "when (faqat vaqt aytilgan bo'lsa, 'YYYY-MM-DD HH:MM'), question, options (massiv).\n"
+        "Egasi tayyor matn bergan bo'lsa, uni O'ZGARTIRMASDAN ol. Post yozib berishni so'rasa, o'zing yoz "
+        "(markdown va HTML ishlatma). Faqat JSON qaytar.\n\nXabar:\n" + text
+    )
+    res = await gemini_post({"contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                             "generationConfig": {"responseMimeType": "application/json"}}, timeout=45)
+    out = json.loads(res["candidates"][0]["content"]["parts"][0]["text"])
+    return out if isinstance(out, dict) else {}
+
+
+async def mc_loop(token: str, bot: Bot):
+    """Rejalashtirilgan postlarni vaqtida joylaydi (reja bazada saqlanadi)."""
+    while True:
+        await asyncio.sleep(20)
+        try:
+            info = data["bots"].get(token)
+            if info is None:
+                return
+            if not is_active(info):
+                continue
+            queue = info.get("mc_queue") or []
+            now = datetime.now(_MC_TZ)
+            for act in [a for a in queue if mc_parse_time(a["when"]) <= now]:
+                queue.remove(act)        # avval o'chiramiz — qayta ishga tushsa ikki marta joylanmaydi
+                save_data()
+                try:
+                    if act["chat"] not in mc_channels(info):
+                        raise RuntimeError("guruh uzilgan")
+                    result = await mc_execute(bot, info, act)
+                except Exception as e:
+                    result = f"❌ Rejadagi post joylanmadi: {html_escape(str(e))}"
+                await bot.send_message(info["admin_id"], result)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logging.warning(f"kanal bot reja xatosi ({token[-6:]}): {e}")
+
+
+def setup_channel_bot(dp: Dispatcher, token: str):
+    def info_():
+        return data["bots"][token]
+
+    def is_owner(uid: int) -> bool:
+        return uid == info_().get("admin_id") or uid == ADMIN_ID
+
+    async def register(bot: Bot, chat) -> None:
+        mc_channels(info_())[str(chat.id)] = {"title": chat.title or str(chat.id), "username": chat.username or ""}
+        info_()["mc_current"] = str(chat.id)
+        save_data()
+
+    @dp.my_chat_member(F.chat.type.in_({"channel", "group", "supergroup"}))
+    async def mc_membership(event: ChatMemberUpdated):
+        cid = str(event.chat.id)
+        if event.new_chat_member.status == ChatMemberStatus.ADMINISTRATOR:
+            if not is_owner(event.from_user.id):
+                return                      # begona kishi qo'shgan kanal ulanmaydi
+            await register(event.bot, event.chat)
+            try:
+                await event.bot.send_message(
+                    event.from_user.id, f"✅ Guruh ulandi: <b>{html_escape(event.chat.title or cid)}</b>")
+            except Exception:
+                pass
+        elif mc_channels(info_()).pop(cid, None) is not None:
+            save_data()
+
+    # Guruh ichida: /ulash (faqat egasi), a'zolarni eslab qolish (@username -> ID) va supergroupga o'tish
+    @dp.message(F.chat.type.in_({"group", "supergroup"}))
+    async def mc_group(message: Message):
+        if message.migrate_to_chat_id:
+            old = mc_channels(info_()).pop(str(message.chat.id), None)
+            if old:
+                mc_channels(info_())[str(message.migrate_to_chat_id)] = old
+                info_()["mc_current"] = str(message.migrate_to_chat_id)
+                save_data()
+            return
+        user = message.from_user
+        if not user:
+            return
+        if (message.text or "").split("@")[0].strip() == "/ulash" and is_owner(user.id):
+            await register(message.bot, message.chat)
+            await message.reply("✅ Guruh ulandi. Endi menga shaxsiy chatda yozing.")
+            return
+        if user.username and not user.is_bot:
+            seen = info_().setdefault("mc_seen", {})
+            if seen.get(user.username.lower()) != user.id:
+                seen[user.username.lower()] = user.id
+                while len(seen) > 3000:
+                    seen.pop(next(iter(seen)))
+                save_data()
+
+    # Qolgan hamma narsa — faqat shaxsiy chatda va faqat egasiga
+    @dp.message(F.chat.type == "private", lambda m: not is_owner(m.from_user.id))
+    async def mc_stranger(message: Message):
+        await message.answer("🔒 Bu shaxsiy bot.")
+
+    @dp.message(F.chat.type == "private", Command("start", "help"))
+    async def mc_start(message: Message):
+        await message.answer(MC_HELP)
+
+    @dp.message(F.chat.type == "private", Command("ulash"))
+    async def mc_link(message: Message):
+        parts = (message.text or "").split(maxsplit=1)
+        if len(parts) < 2:
+            await message.answer("Yozing: /ulash @guruh")
+            return
+        ref = parts[1].strip()
+        try:
+            chat = await message.bot.get_chat(int(ref) if ref.lstrip("-").isdigit() else ref)
+            me = await message.bot.get_chat_member(chat.id, message.bot.id)
+            owner = await message.bot.get_chat_member(chat.id, message.from_user.id)
+            ok = (chat.type in ("channel", "group", "supergroup") and me.status == ChatMemberStatus.ADMINISTRATOR
+                  and owner.status in (ChatMemberStatus.CREATOR, ChatMemberStatus.ADMINISTRATOR))
+        except Exception:
+            ok = False
+        if not ok:
+            await message.answer("❌ Ulanmadi. Men ham, siz ham shu guruhda admin bo'lishimiz kerak.")
+            return
+        await register(message.bot, chat)
+        await message.answer(f"✅ Guruh ulandi: <b>{html_escape(chat.title or ref)}</b>")
+
+    def channels_kb():
+        cur = mc_current(info_())
+        return InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=("✅ " if cid == cur else "") + ch["title"][:40], callback_data=f"mc_ch_{cid}")]
+            for cid, ch in mc_channels(info_()).items()])
+
+    @dp.message(F.chat.type == "private", Command("guruhlar"))
+    async def mc_list(message: Message):
+        if not mc_channels(info_()):
+            await message.answer("Hali guruh ulanmagan. Meni guruhga admin qiling.")
+            return
+        await message.answer("Qaysi guruhda ishlaymiz?", reply_markup=channels_kb())
+
+    @dp.callback_query(F.data.startswith("mc_ch_"))
+    async def mc_pick(callback: CallbackQuery):
+        if not is_owner(callback.from_user.id):
+            return
+        cid = callback.data[len("mc_ch_"):]
+        if cid in mc_channels(info_()):
+            info_()["mc_current"] = cid
+            save_data()
+            try:
+                await callback.message.edit_reply_markup(reply_markup=channels_kb())
+            except TelegramBadRequest:
+                pass
+        await callback.answer("✅")
+
+    async def propose(message: Message, **act):
+        act.setdefault("chat", mc_current(info_()))
+        act["key"] = uuid.uuid4().hex[:10]
+        _MC_PENDING[(token, message.from_user.id, act["key"])] = act
+        await message.answer(mc_preview(info_(), act), reply_markup=mc_confirm_kb(act))
+
+    async def need_channel(message: Message) -> bool:
+        if mc_current(info_()):
+            return False
+        await message.answer("Avval guruh ulang: meni guruhga admin qiling yoki /ulash @guruh")
+        return True
+
+    @dp.message(F.chat.type == "private", Command("tahrir", "ochir", "pin", "unpin", "nom", "tavsif", "sorov"))
+    async def mc_commands(message: Message):
+        if await need_channel(message):
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        cmd = parts[0].lstrip("/").split("@")[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+        if cmd == "unpin":
+            await propose(message, kind="unpin")
+        elif cmd in ("nom", "tavsif") and rest:
+            await propose(message, kind="title" if cmd == "nom" else "desc", text=rest)
+        elif cmd == "sorov" and len(rest.split("|")) >= 3:
+            q, *opts = [x.strip() for x in rest.split("|")]
+            await propose(message, kind="poll", question=q, options=[o for o in opts if o])
+        elif cmd in ("tahrir", "ochir", "pin") and rest:
+            link, *tail = rest.split(maxsplit=1)
+            target = mc_target(info_(), link)
+            if not target or (cmd == "tahrir" and not tail):
+                await message.answer("❌ Ulangan guruhdagi post havolasini yuboring (tahrirga yangi matn ham kerak).")
+                return
+            kind = {"tahrir": "edit", "ochir": "delete", "pin": "pin"}[cmd]
+            extra = {"text": tail[0]} if kind == "edit" else {}
+            await propose(message, kind=kind, chat=target[0], mid=target[1], **extra)
+        else:
+            await message.answer("Namuna uchun /help ni bosing.")
+
+    @dp.message(F.chat.type == "private", Command("ban", "unban", "mute", "unmute"))
+    async def mc_members(message: Message):
+        if await need_channel(message):
+            return
+        parts = (message.text or "").split()
+        cmd = parts[0].lstrip("/").split("@")[0].lower()
+        ref = parts[1] if len(parts) > 1 else ""
+        uid = int(ref) if ref.isdigit() else (info_().get("mc_seen") or {}).get(ref.lstrip("@").lower())
+        if not uid:
+            await message.answer(
+                f"Yozing: /{cmd} @username yoki ID. @username faqat bot ulangandan keyin "
+                "guruhda yozgan a'zolar uchun ishlaydi.")
+            return
+        minutes = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 60
+        await propose(message, kind=cmd, user_id=uid, who=ref, minutes=max(1, min(minutes, 525600)))
+
+    @dp.message(F.chat.type == "private", Command("reja"))
+    async def mc_queue_list(message: Message):
+        queue = info_().get("mc_queue") or []
+        if not queue:
+            await message.answer("Rejada post yo'q.")
+            return
+        rows = [[InlineKeyboardButton(text=f"🗑 {a['when']} · {(a.get('text') or 'media')[:25]}",
+                                      callback_data=f"mc_del_{a['key']}")] for a in queue[:20]]
+        await message.answer("⏰ Rejadagi postlar (bosilsa o'chadi):",
+                             reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+    @dp.callback_query(F.data.startswith("mc_del_"))
+    async def mc_queue_del(callback: CallbackQuery):
+        if not is_owner(callback.from_user.id):
+            return
+        key = callback.data[len("mc_del_"):]
+        info_()["mc_queue"] = [a for a in info_().get("mc_queue") or [] if a["key"] != key]
+        save_data()
+        await callback.answer("🗑 O'chirildi")
+        await callback.message.edit_text("✅ Rejadan o'chirildi. Ro'yxat: /reja")
+
+    @dp.message(F.chat.type == "private", Command("stat"))
+    async def mc_stat(message: Message):
+        if await need_channel(message):
+            return
+        cid = mc_current(info_())
+        try:
+            n = await message.bot.get_chat_member_count(int(cid))
+        except Exception as e:
+            await message.answer(f"❌ {html_escape(str(e))}")
+            return
+        title = html_escape(mc_channels(info_())[cid]["title"])
+        await message.answer(f"📊 <b>{title}</b>: {n:,} a'zo")
+
+    @dp.callback_query(F.data.regexp(r"^mc_(ok|okpin|later|no)_"))
+    async def mc_decide(callback: CallbackQuery):
+        uid = callback.from_user.id
+        if not is_owner(uid):
+            return
+        _, what, key = callback.data.split("_", 2)
+        act = _MC_PENDING.get((token, uid, key))
+        if not act:
+            await callback.answer("Muddati o'tgan, qaytadan yuboring.", show_alert=True)
+            return
+        if what == "later":
+            act["waiting_time"] = True
+            await callback.answer()
+            await callback.message.edit_text(
+                "⏰ Vaqtni yozing: <code>18:30</code> yoki <code>2026-12-31 23:59</code> (Toshkent)")
+            return
+        _MC_PENDING.pop((token, uid, key), None)
+        await callback.answer()
+        if what == "no":
+            await callback.message.edit_text("❌ Bekor qilindi.")
+            return
+        if act["chat"] not in mc_channels(info_()):
+            await callback.message.edit_text("❌ Bu guruh uzilgan.")
+            return
+        act["pin"] = act.get("pin") or what == "okpin"
+        if act.get("when"):
+            info_().setdefault("mc_queue", []).append(act)
+            save_data()
+            await callback.message.edit_text(f"⏰ Rejaga qo'shildi: {act['when']}. Ro'yxat: /reja")
+            return
+        try:
+            result = await mc_execute(callback.bot, info_(), act)
+        except Exception as e:
+            result = f"❌ Bajarilmadi: {html_escape(str(e))}\nMening admin huquqlarimni tekshiring."
+        await callback.message.edit_text(result)
+
+    @dp.message(F.chat.type == "private")
+    async def mc_any(message: Message):
+        uid = message.from_user.id
+        # 1) rejalashtirish uchun vaqt kutilyaptimi
+        waiting = next((a for (t, u, _), a in list(_MC_PENDING.items())
+                        if t == token and u == uid and a.get("waiting_time")), None)
+        if waiting and message.text:
+            dt = mc_parse_time(message.text)
+            if not dt or dt <= datetime.now(_MC_TZ):
+                await message.answer("❌ Vaqt noto'g'ri yoki o'tib ketgan. Postni qaytadan yuboring.")
+                _MC_PENDING.pop((token, uid, waiting["key"]), None)
+                return
+            waiting.pop("waiting_time")
+            waiting["when"] = dt.strftime("%Y-%m-%d %H:%M")
+            await message.answer(mc_preview(info_(), waiting), reply_markup=mc_confirm_kb(waiting))
+            return
+        if await need_channel(message):
+            return
+        # 2) albom (bir nechta rasm/video) — yig'ib, bitta post qilamiz
+        if message.media_group_id:
+            akey = (token, message.media_group_id)
+            first = akey not in _MC_ALBUMS
+            _MC_ALBUMS.setdefault(akey, []).append(message.message_id)
+            if first:
+                await asyncio.sleep(1.5)
+                await propose(message, kind="copy", from_chat=message.chat.id, mids=_MC_ALBUMS.pop(akey))
+            return
+        # 3) oddiy matn — AI buyruq sifatida tushunadi
+        if message.text and GEMINI_API_KEY:
+            try:
+                got = await mc_ai_intent(message.text)
+            except Exception as e:
+                logging.info(f"kanal bot AI xatosi: {e}")
+                got = {}
+            kind = got.get("action")
+            txt = str(got.get("text") or "").strip()
+            when = None
+            if got.get("when"):
+                dt = mc_parse_time(str(got["when"]))
+                if not dt or dt <= datetime.now(_MC_TZ):
+                    await message.answer("❌ Vaqtni tushunmadim yoki u o'tib ketgan. Aniqroq yozing.")
+                    return
+                when = dt.strftime("%Y-%m-%d %H:%M")
+            later = {"when": when} if when else {}
+            if kind == "post" and txt:
+                await propose(message, kind="text", text=txt, **later)
+                return
+            if kind in ("title", "desc") and txt:
+                await propose(message, kind=kind, text=txt, **later)
+                return
+            if kind in ("ban", "unban", "mute", "unmute"):
+                ref = str(got.get("user") or "").strip()
+                who = int(ref) if ref.isdigit() else (info_().get("mc_seen") or {}).get(ref.lstrip("@").lower())
+                if not who:
+                    await message.answer("A'zoni topmadim. @username yoki ID raqamini yozing.")
+                    return
+                mins = str(got.get("minutes") or "")
+                await propose(message, kind=kind, user_id=who, who=ref,
+                              minutes=max(1, min(int(mins) if mins.isdigit() else 60, 525600)), **later)
+                return
+            if kind == "unpin":
+                await propose(message, kind="unpin", **later)
+                return
+            if kind == "poll" and got.get("question") and len(got.get("options") or []) >= 2:
+                await propose(message, kind="poll", question=str(got["question"]),
+                              options=[str(o) for o in got["options"]], **later)
+                return
+            if kind in ("edit", "delete", "pin"):
+                target = mc_target(info_(), str(got.get("link") or ""))
+                if not target or (kind == "edit" and not txt):
+                    await message.answer("Qaysi post? Havolasini yuboring (tahrirga yangi matnni ham yozing).")
+                    return
+                extra = {"text": txt} if kind == "edit" else {}
+                await propose(message, kind=kind, chat=target[0], mid=target[1], **extra, **later)
+                return
+        # 4) qolgani — xabarning o'zi post
+        await propose(message, kind="copy", from_chat=message.chat.id, mids=[message.message_id])
+
+# ===================== /KANAL BOSHQARUVCHI BOT =====================
+
+
 SETUP_FUNCTIONS = {
+    "channel": setup_channel_bot,
     "city": setup_city_bot,
     "download": setup_download_bot,
     "subs": setup_subs_bot,
@@ -27526,6 +28101,11 @@ async def start_child_bot(token: str, bot_type: str):
         if _old_loop:
             _old_loop.cancel()
         _SB_LOOPS[token] = asyncio.create_task(sb_loop(token, child_bot))
+    if bot_type == "channel":
+        _old_mc = _MC_LOOPS.pop(token, None)
+        if _old_mc:
+            _old_mc.cancel()
+        _MC_LOOPS[token] = asyncio.create_task(mc_loop(token, child_bot))
     if bot_type == "shop":
         # Savdo bot: klaviatura yonidagi Menu tugmasi hamma obunachilar uchun — «Do'kon» mini app
         _sinfo = data["bots"].get(token, {})
@@ -29502,7 +30082,7 @@ async def api_create_info(request):
         return web.json_response({"error": "invalid_init_data"}, status=401, headers={"Cache-Control": "no-store"})
     full_admin = is_full_admin(uid)
     types = []
-    for key, name in available_bot_types().items():
+    for key, name in available_bot_types(uid).items():
         if key in MINIAPP_HIDDEN_TYPES:
             continue
         trial = get_trial_config(key)
@@ -29553,7 +30133,7 @@ async def api_create_bot(request):
         return _create_error("blocked", "Siz Bot Creator'dan foydalanishdan bloklangansiz.", 403)
 
     bot_type = body.get("bot_type")
-    if bot_type not in BOT_TYPES or bot_type in MINIAPP_HIDDEN_TYPES or not is_type_available(bot_type):
+    if bot_type not in BOT_TYPES or bot_type in MINIAPP_HIDDEN_TYPES or not is_type_available(bot_type, uid):
         return _create_error("bad_type", "Bot shabloni tanlanmagan.")
 
     token = (body.get("token") or "").strip()
@@ -32578,7 +33158,7 @@ class BotMetricsMiddleware(BaseMiddleware):
         return result
 
 
-_BOT_EMOJI = {"city": "🏙", "subs": "💳", "download": "📥", "openbudget": "🗳", "kino_pro": "🎬", "shop": "🛍", "paqildoq": "🧨", "paqildoq2": "🎆", "ai": "🤖", "taxi": "🚕", "nakrutka": "🚀"}
+_BOT_EMOJI = {"channel": "📢", "city": "🏙", "subs": "💳", "download": "📥", "openbudget": "🗳", "kino_pro": "🎬", "shop": "🛍", "paqildoq": "🧨", "paqildoq2": "🎆", "ai": "🤖", "taxi": "🚕", "nakrutka": "🚀"}
 _creator_username_cache = {"v": ""}
 
 
