@@ -16,7 +16,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, BaseMiddleware
 from aiogram.filters import Command
 from io import BytesIO
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, ChatPermissions, MenuButtonWebApp, MenuButtonCommands, BotCommand, BotCommandScopeChat, WebAppInfo, LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, ChatPermissions, ChatJoinRequest, MenuButtonWebApp, MenuButtonCommands, BotCommand, BotCommandScopeChat, WebAppInfo, LabeledPrice, PreCheckoutQuery, FSInputFile, BufferedInputFile
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode, ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -27647,6 +27647,25 @@ async def mc_execute(bot: Bot, info: dict, act: dict) -> str:
         perms = (await bot.get_chat(cid)).permissions      # guruhning umumiy ruxsatlari qaytariladi
         await bot.restrict_chat_member(cid, who, perms, use_independent_chat_permissions=True)
         return "✅ Yozishga ruxsat berildi."
+    if kind in ("approve", "decline"):
+        reqs = mc_requests(info, act["chat"])
+        method = bot.approve_chat_join_request if kind == "approve" else bot.decline_chat_join_request
+        done, errors = 0, []
+        for u in act["user_ids"]:
+            try:
+                await method(cid, int(u))
+                done += 1
+                reqs.pop(u, None)
+            except TelegramBadRequest as e:
+                errors.append(str(e))
+                if "HIDE_REQUESTER_MISSING" in str(e) or "USER_ALREADY_PARTICIPANT" in str(e):
+                    reqs.pop(u, None)       # so'rov allaqachon ko'rib chiqilgan
+            await asyncio.sleep(0.1)
+        save_data()
+        out = f"✅ {done} ta so'rov {'qabul qilindi' if kind == 'approve' else 'rad etildi'}."
+        if errors:
+            out += f" ❌ {len(errors)} tasi bajarilmadi: {html_escape(errors[0][:150])}"
+        return out
     if kind == "poll":
         await bot.send_poll(cid, act["question"][:300], [o[:100] for o in act["options"][:10]])
         return "✅ So'rovnoma joylandi."
@@ -27689,7 +27708,7 @@ _MC_HISTORY = {}      # token -> oxirgi suhbat
 _MC_LOG = {}          # (token, chat_id) -> guruhdagi oxirgi xabarlar (faqat xotirada)
 _MC_MEDIA = {}        # token -> admin oxirgi yuborgan media: {"chat": ..., "mids": [...]}
 _MC_LOCKS = {}
-MC_CONFIRM = ("delete_message", "ban_member")      # doim tugma bilan tasdiqlanadi
+MC_CONFIRM = ("delete_message", "ban_member", "decline_join_requests")      # doim tugma bilan tasdiqlanadi
 
 MC_HELP = (
     "🤖 <b>Guruh AI yordamchisi</b>\n\n"
@@ -27699,6 +27718,7 @@ MC_HELP = (
     "• «Ertaga 9:00 da yig'ilishni eslat»\n"
     "• «Bugun guruhda nima gaplar bo'ldi?»\n"
     "• «Alini 1 soatga jim qil»\n"
+    "• «Qo'shilish so'rovlari nechta? Hammasini qabul qil»\n"
     "• «Havola tashlaganlarning xabarini o'chirib tur»\n"
     "• Rasm yuboring va «shuni guruhga tashla» deng"
 )
@@ -27743,6 +27763,11 @@ MC_TOOLS = [{"functionDeclarations": [
     _mc_fn("set_auto_rules", "Guruhni avtomatik nazorat qilish qoidalari (oddiy a'zolar xabari o'chiriladi)", group=_G,
            block_links=("BOOLEAN", "Havolali xabarlar o'chirilsinmi"),
            banned_words=("ARRAY", "Taqiqlangan so'zlarning TO'LIQ ro'yxati (bo'sh ro'yxat — tozalash)")),
+    _mc_fn("list_join_requests", "Guruhga qo'shilishni so'rab kutayotganlar ro'yxati va soni", group=_G),
+    _mc_fn("approve_join_requests", "Qo'shilish so'rovini qabul qilish", group=_G,
+           member=("STRING", "@username, ismi yoki ID. Bo'sh bo'lsa — HAMMASI")),
+    _mc_fn("decline_join_requests", "Qo'shilish so'rovini rad etish", group=_G,
+           member=("STRING", "@username, ismi yoki ID. Bo'sh bo'lsa — HAMMASI")),
     _mc_fn("list_scheduled", "Rejadagi xabarlar ro'yxati"),
     _mc_fn("cancel_scheduled", "Rejadagi xabarni bekor qilish", ["key"], key=("STRING", "Reja kaliti")),
 ]}]
@@ -27771,6 +27796,23 @@ def mc_member_id(info: dict, token: str, cid: str, ref):
     return ids.pop() if len(ids) == 1 else None     # bir nechta bo'lsa — taxmin qilmaymiz
 
 
+def mc_requests(info: dict, cid: str) -> dict:
+    """Bot ko'rgan, hali javob berilmagan qo'shilish so'rovlari: {str(uid): {...}}"""
+    return info.setdefault("mc_requests", {}).setdefault(cid, {})
+
+
+def mc_pick_requests(info: dict, cid: str, ref) -> list:
+    reqs = mc_requests(info, cid)
+    ref = str(ref or "").strip().lstrip("@").lower()
+    if not ref:
+        return list(reqs)
+    exact = [u for u, r in reqs.items() if ref in (u, r["username"].lower())]
+    if exact:
+        return exact
+    found = [u for u, r in reqs.items() if ref in r["name"].lower()]
+    return found if len(found) == 1 else []
+
+
 def mc_build_action(info: dict, token: str, name: str, args: dict):
     """AI chaqirgan funksiya -> mc_execute tushunadigan amal. Xato bo'lsa ValueError."""
     cid = mc_group_id(info, args.get("group"))
@@ -27779,7 +27821,7 @@ def mc_build_action(info: dict, token: str, name: str, args: dict):
     kinds = {"send_message": "text", "send_admin_media": "copy", "edit_message": "edit", "delete_message": "delete",
              "pin_message": "pin", "unpin_message": "unpin", "ban_member": "ban", "unban_member": "unban",
              "mute_member": "mute", "unmute_member": "unmute", "set_title": "title", "set_description": "desc",
-             "create_poll": "poll"}
+             "create_poll": "poll", "approve_join_requests": "approve", "decline_join_requests": "decline"}
     if name not in kinds:
         raise ValueError("Noma'lum funksiya")
     act = {"kind": kinds[name], "chat": cid, "key": uuid.uuid4().hex[:10], "pin": bool(args.get("pin"))}
@@ -27810,7 +27852,13 @@ def mc_build_action(info: dict, token: str, name: str, args: dict):
         act["options"] = [str(o) for o in args.get("options") or []]
         if not act["question"] or len(act["options"]) < 2:
             raise ValueError("Savol va kamida 2 ta variant kerak")
-    if args.get("when"):
+    if name.endswith("_join_requests"):
+        act["user_ids"] = mc_pick_requests(info, cid, args.get("member"))
+        if not act["user_ids"]:
+            raise ValueError("Mos kutayotgan so'rov topilmadi")
+        names = [mc_requests(info, cid)[u]["name"] for u in act["user_ids"]]
+        act["who"] = f"{len(names)} kishi: " + ", ".join(names[:15]) + ("…" if len(names) > 15 else "")
+    if args.get("when") and not name.endswith("_join_requests"):
         dt = mc_parse_time(str(args["when"]))
         if not dt or dt <= datetime.now(_MC_TZ):
             raise ValueError("Vaqt noto'g'ri yoki o'tib ketgan")
@@ -27824,6 +27872,14 @@ async def mc_tool(bot: Bot, token: str, info: dict, name: str, args: dict, ctx: 
         if name == "list_scheduled":
             return {"items": [{"key": a["key"], "when": a["when"], "text": a.get("text", "media")[:100]}
                               for a in info.get("mc_queue") or []]}
+        if name == "list_join_requests":
+            cid = mc_group_id(info, args.get("group"))
+            if not cid:
+                return {"error": "Guruh topilmadi"}
+            ctx["untrusted"] = True       # ismlarni begonalar yozgan
+            reqs = mc_requests(info, cid)
+            return {"count": len(reqs), "requests": [{"id": u, **r} for u, r in list(reqs.items())[-50:]],
+                    "note": "Faqat bot ulangandan keyin kelgan so'rovlar. Bundan oldingilarini Telegram botlarga bermaydi."}
         if name == "cancel_scheduled":
             old = info.get("mc_queue") or []
             info["mc_queue"] = [a for a in old if a["key"] != args.get("key")]
@@ -27929,7 +27985,8 @@ def mc_describe(info: dict, act: dict) -> str:
     names = {"text": "Xabar yuborish", "copy": "Media yuborish", "edit": "Tahrirlash", "delete": "Xabarni O'CHIRISH",
              "pin": "Qadash", "unpin": "Qadalganni olish", "ban": "A'zoni BLOKLASH", "unban": "Blokdan chiqarish",
              "mute": "Jim qilish", "unmute": "Ruxsat berish", "title": "Nomni o'zgartirish",
-             "desc": "Tavsifni o'zgartirish", "poll": "So'rovnoma"}
+             "desc": "Tavsifni o'zgartirish", "poll": "So'rovnoma", "approve": "So'rovlarni qabul qilish",
+             "decline": "So'rovlarni RAD ETISH"}
     out = f"{names[act['kind']]} — {mc_channels(info).get(act['chat'], {}).get('title', '?')}"
     for label, key in (("Xabar №", "mid"), ("👤 ", "who"), ("⏰ ", "when")):
         if act.get(key):
@@ -27981,6 +28038,17 @@ def setup_channel_bot(dp: Dispatcher, token: str):
         elif mc_channels(info_()).pop(cid, None) is not None:
             save_data()
 
+    @dp.chat_join_request()
+    async def mc_join_request(event: ChatJoinRequest):
+        cid = str(event.chat.id)
+        if cid not in mc_channels(info_()):
+            return
+        u = event.from_user
+        mc_requests(info_(), cid)[str(u.id)] = {
+            "name": u.full_name[:100], "username": u.username or "",
+            "when": event.date.astimezone(_MC_TZ).strftime("%d.%m.%Y %H:%M")}
+        save_data()
+
     async def moderate(message: Message) -> bool:
         cid = str(message.chat.id)
         rules = (info_().get("mc_rules") or {}).get(cid)
@@ -28021,6 +28089,9 @@ def setup_channel_bot(dp: Dispatcher, token: str):
             register(message.chat)
             await message.reply("✅ Guruh ulandi. Endi menga shaxsiy chatda yozing.")
             return
+        for joined in message.new_chat_members or []:       # qabul qilinganlar ro'yxatdan chiqadi
+            if mc_requests(info_(), cid).pop(str(joined.id), None):
+                save_data()
         if cid not in mc_channels(info_()) or await moderate(message):
             return
         text = message.text or message.caption
@@ -28043,6 +28114,12 @@ def setup_channel_bot(dp: Dispatcher, token: str):
     @dp.message(F.chat.type == "private", Command("start", "help"))
     async def mc_start(message: Message):
         await message.answer(MC_HELP)
+
+    @dp.message(F.chat.type == "private", Command("ulash"))
+    async def mc_link_hint(message: Message):
+        names = ", ".join(c["title"] for c in mc_channels(info_()).values())
+        await message.answer((f"✅ Ulangan guruhlar: {names}\n\n" if names else "")
+                             + "Yangi guruh ulash uchun /ulash ni o'sha guruhning ichida yozing.", parse_mode=None)
 
     @dp.message(F.chat.type == "private")
     async def mc_any(message: Message):
