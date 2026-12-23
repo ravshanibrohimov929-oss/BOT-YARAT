@@ -2112,6 +2112,7 @@ class AddSeries(StatesGroup):
 
 class AddChannel(StatesGroup):
     choosing_type = State()
+    waiting_zayafka = State()
     waiting_username = State()
     waiting_title = State()
     waiting_link = State()
@@ -2668,7 +2669,10 @@ async def get_missing_channels(bot: Bot, channels: dict, user_id: int):
     shuning uchun ular bloklovchi hisoblanmaydi — faqat reklama tugmasi sifatida ko'rsatiladi."""
     missing = []
     for chat_id, info in channels.items():
-        if info.get("type", "telegram") != "telegram":
+        ctype = info.get("type", "telegram")
+        if ctype not in ("telegram", "zayafka"):
+            continue
+        if ctype == "zayafka" and str(user_id) in (info.get("requested") or {}):
             continue
         try:
             member = await bot.get_chat_member(chat_id=int(chat_id), user_id=user_id)
@@ -2682,11 +2686,13 @@ async def get_missing_channels(bot: Bot, channels: dict, user_id: int):
 
 
 def subscribe_kb(missing, channels: dict, show_premium: bool = False):
-    buttons = [[InlineKeyboardButton(text=info["title"], url=f"https://t.me/{info['username'].lstrip('@')}")] for info in missing]
+    buttons = [[InlineKeyboardButton(text=f"📝 {info['title']} — so'rov yuborish", url=info["url"])
+                if info.get("type") == "zayafka" else
+                InlineKeyboardButton(text=info["title"], url=f"https://t.me/{info['username'].lstrip('@')}")] for info in missing]
     # Instagram/TikTok/YouTube/Boshqa havola — tekshirib bo'lmaydi, shuning uchun har doim reklama sifatida qo'shiladi
     for info in channels.values():
         ctype = info.get("type", "telegram")
-        if ctype != "telegram":
+        if ctype not in ("telegram", "zayafka"):
             emoji = SOCIAL_EMOJI.get(ctype, "🔗")
             buttons.append([InlineKeyboardButton(text=f"{emoji} {info['title']}", url=info["url"])])
     if show_premium:
@@ -2799,7 +2805,9 @@ def setup_subscription_handlers(dp: Dispatcher, token: str, admin_id: int):
     info.setdefault("channels", {})
 
     def channel_type_kb():
-        return InlineKeyboardMarkup(inline_keyboard=[
+        zayafka = ([[InlineKeyboardButton(text="📝 Zayafka kanal (so'rovli)", callback_data="chtype_zayafka")]]
+                   if info.get("type") == "kino_pro" else [])
+        return InlineKeyboardMarkup(inline_keyboard=zayafka + [
             [
                 InlineKeyboardButton(text="📢 Telegram kanal", callback_data="chtype_telegram"),
                 InlineKeyboardButton(text="📸 Instagram", callback_data="chtype_instagram"),
@@ -2830,6 +2838,12 @@ def setup_subscription_handlers(dp: Dispatcher, token: str, admin_id: int):
                 "⚠️ Bot o'sha kanalda ADMIN bo'lishi shart!"
             )
             await state.set_state(AddChannel.waiting_username)
+        elif ctype == "zayafka":
+            await callback.message.answer(
+                "1️⃣ Botni kanalga <b>ADMIN</b> qiling va <b>«Foydalanuvchilarni taklif qilish»</b> huquqini yoqing.\n"
+                "2️⃣ Keyin o'sha kanaldan istalgan postni shu yerga <b>forward</b> qiling "
+                "(yoki kanal ID: -100..., yoki @username yuboring).")
+            await state.set_state(AddChannel.waiting_zayafka)
         else:
             await state.update_data(ch_type=ctype)
             await callback.message.answer("Kanal/sahifa nomini yuboring (masalan: Ravshan Media):")
@@ -2863,6 +2877,56 @@ def setup_subscription_handlers(dp: Dispatcher, token: str, admin_id: int):
         except Exception as e:
             await message.answer(f"❌ Xatolik: kanal topilmadi.\n{e}")
         await state.clear()
+
+    @dp.message(AddChannel.waiting_zayafka)
+    async def ch_add_zayafka(message: Message, state: FSMContext):
+        if not is_admin(info, message.from_user.id):
+            return
+        origin = getattr(message.forward_origin, "chat", None)
+        text = (message.text or "").strip()
+        ref = origin.id if origin else (int(text) if text.startswith("-") and text[1:].isdigit()
+                                        else text if text.startswith("@") else None)
+        if ref is None:
+            await state.clear()
+            await message.answer("❌ Kanal aniqlanmadi. «➕ Kanal qo'shish»ni qaytadan bosing.")
+            return
+        try:
+            chat = await message.bot.get_chat(ref)
+            if chat.type != "channel":
+                raise ValueError("bu kanal emas")
+            link = await message.bot.create_chat_invite_link(chat.id, creates_join_request=True, name="Majburiy obuna")
+        except Exception as e:
+            await message.answer(
+                "❌ Qo'shilmadi. Bot kanalda admin va «Foydalanuvchilarni taklif qilish» huquqi borligini tekshiring.\n"
+                f"{html_escape(str(e))}")
+            await state.clear()
+            return
+        old = info["channels"].get(str(chat.id)) or {}
+        info["channels"][str(chat.id)] = {"type": "zayafka", "title": chat.title, "url": link.invite_link,
+                                          "requested": old.get("requested") or {}}
+        save_data()
+        await message.answer(f"✅ Zayafka kanal qo'shildi: {html_escape(chat.title)}\n{link.invite_link}")
+        await state.clear()
+
+    def zayafka_channel(chat_id):
+        c = info["channels"].get(str(chat_id))
+        return c if c and c.get("type") == "zayafka" else None
+
+    if info.get("type") == "kino_pro":
+        @dp.chat_join_request()
+        async def zayafka_request(req: ChatJoinRequest):
+            c = zayafka_channel(req.chat.id)
+            if c is not None:
+                c.setdefault("requested", {})[str(req.from_user.id)] = 1
+                save_data()
+
+        @dp.chat_member()
+        async def zayafka_left(event: ChatMemberUpdated):
+            # kanaldan chiqib ketsa — qaytadan so'rov yuborishi kerak
+            c = zayafka_channel(event.chat.id)
+            if c is not None and event.new_chat_member.status in (ChatMemberStatus.LEFT, ChatMemberStatus.KICKED):
+                if (c.get("requested") or {}).pop(str(event.new_chat_member.user.id), None):
+                    save_data()
 
     @dp.message(AddChannel.waiting_title)
     async def ch_add_title_process(message: Message, state: FSMContext):
@@ -2902,8 +2966,9 @@ def setup_subscription_handlers(dp: Dispatcher, token: str, admin_id: int):
                 if ctype == "telegram":
                     lines.append(f"• 📢 {c['title']} ({c['username']})")
                 else:
-                    emoji = SOCIAL_EMOJI.get(ctype, "🔗")
-                    lines.append(f"• {emoji} {c['title']} ({c['url']})")
+                    emoji = "📝" if ctype == "zayafka" else SOCIAL_EMOJI.get(ctype, "🔗")
+                    extra = f" — so'rov yuborganlar: {len(c.get('requested') or {})}" if ctype == "zayafka" else ""
+                    lines.append(f"• {emoji} {c['title']} ({c['url']}){extra}")
             await callback.message.answer("📋 Majburiy obuna kanallari:\n\n" + "\n".join(lines))
         await callback.answer()
 
@@ -11376,7 +11441,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
             out.append({"id": cid, "title": str(title or cid)})
 
         for key, c in (info.get("channels") or {}).items():
-            if isinstance(c, dict) and c.get("type") == "telegram":
+            if isinstance(c, dict) and c.get("type") in ("telegram", "zayafka"):
                 add(key, c.get("title") or c.get("username"))
         for c in info.get("autopost_channels", []) or []:
             add(c.get("chat_id"), c.get("title") or (("@" + c["username"]) if c.get("username") else None))
@@ -33285,6 +33350,8 @@ class BotPaywallMiddleware(BaseMiddleware):
         info = data["bots"].get(self.token)
         if info is None or is_active(info):
             return await handler(event, payload)
+        if getattr(event, "chat_join_request", None) is not None:
+            return await handler(event, payload)    # zayafka so'rovlari yo'qolmasin
         if getattr(event, "my_chat_member", None) is not None or getattr(event, "chat_member", None) is not None:
             return await handler(event, payload)
         msg = getattr(event, "message", None)
