@@ -2110,6 +2110,10 @@ class AddSeries(StatesGroup):
     waiting_episode = State()
 
 
+class RefPay(StatesGroup):
+    amount = State()
+
+
 class AddChannel(StatesGroup):
     choosing_type = State()
     waiting_zayafka = State()
@@ -2886,10 +2890,15 @@ def setup_subscription_handlers(dp: Dispatcher, token: str, admin_id: int):
         text = (message.text or "").strip()
         ref = origin.id if origin else (int(text) if text.startswith("-") and text[1:].isdigit()
                                         else text if text.startswith("@") else None)
+        if "t.me/+" in text or "joinchat/" in text or text.startswith(("+", "@+")):
+            # taklif havolasidan bot kanalni aniqlay olmaydi — holat saqlanadi, forward kutiladi
+            await message.answer(
+                "⚠️ Taklif havolasi ishlamaydi.\n\nO'sha kanaldan istalgan <b>postni forward</b> qiling "
+                "yoki kanal ID raqamini (-100...) yuboring. Havolani bot o'zi yaratadi.")
+            return
         if ref is None:
             await state.clear()
-            await message.answer("❌ Kanal aniqlanmadi. «➕ Kanal qo'shish»ni qaytadan bosing.")
-            return
+            raise SkipHandler      # menyu tugmasi yoki boshqa xabar — odatdagidek ishlansin
         try:
             chat = await message.bot.get_chat(ref)
             if chat.type != "channel":
@@ -11893,6 +11902,13 @@ def setup_kino_bot(dp: Dispatcher, token: str):
             nav.append(InlineKeyboardButton(text="▶️", callback_data="%s%d" % (prefix, page + 1)))
         return nav
 
+    def ref_paid(ru) -> int:
+        """Shu odamning hisobidan ayirilgan (to'langan) takliflar soni."""
+        return int((info.get("ref_paid") or {}).get(str(ru), 0))
+
+    def ref_left(ru) -> int:
+        return len((info.get("referrals") or {}).get(str(ru)) or []) - ref_paid(ru)
+
     def ref_stats_view(page: int):
         rows = ref_rows()
         total = sum(r[1] for r in rows)
@@ -11911,15 +11927,18 @@ def setup_kino_bot(dp: Dispatcher, token: str):
             tail = (" · shu hafta +%d" % wk) if wk else ""
             if b:
                 tail += " · 🎁 %s so'm" % fmt_som(b)
+            if ref_paid(ru):
+                tail += "\n      💸 To'langan: %d · <b>Qoldi: %d</b>" % (ref_paid(ru), ref_left(ru))
             lines.append("%s %s\n      <b>%d</b> ta taklif%s\n      🕒 Oxirgisi: %s"
                          % (medals.get(i, "%d." % i), ref_who(ru), n, tail, ref_last(ru)))
-            buttons.append([InlineKeyboardButton(text="👤 %d. %s — %d ta" % (i, str(names.get(ru) or ru)[:30], n),
+            buttons.append([InlineKeyboardButton(text="👤 %d. %s — %d ta" % (i, str(names.get(ru) or ru)[:30], ref_left(ru)),
                                                  callback_data="kino_ref_u_%s_0" % ru)])
         text = head + "\n🏆 <b>Reyting</b> (%d/%d-sahifa)\n\n" % (page + 1, pages) + "\n\n".join(lines)
         text += "\n\n👇 Kimlarni taklif qilganini ko'rish uchun tugmani bosing."
         nav = ref_nav("kino_ref_st_", page, pages)
         if nav:
             buttons.append(nav)
+        buttons.append([InlineKeyboardButton(text="➖ Hisobdan ayirish", callback_data="kino_ref_mlist_0")])
         buttons.append([InlineKeyboardButton(text="📤 CSV yuklab olish", callback_data="kino_ref_csv")])
         return text, InlineKeyboardMarkup(inline_keyboard=buttons)
 
@@ -11932,10 +11951,99 @@ def setup_kino_bot(dp: Dispatcher, token: str):
                  for i, u in enumerate(lst[page * per:(page + 1) * per], page * per)]
         text = ("👤 %s\n➕ Jami taklif qilgan: <b>%d</b> ta (%d/%d-sahifa)\n\n"
                 % (ref_who(ru), len(lst), page + 1, pages)) + "\n".join(lines)
+        if ref_paid(ru):
+            hist = [r for r in info.get("ref_paylog") or [] if r["uid"] == ru][-5:]
+            text += "\n\n💸 To'langan: %d · Qoldi: <b>%d</b>" % (ref_paid(ru), ref_left(ru))
+            for r in hist:
+                when = datetime.fromtimestamp(r["ts"], timezone(timedelta(hours=5))).strftime("%d.%m.%Y %H:%M")
+                text += "\n  • %s: −%d" % (when, r["n"])
         nav = ref_nav("kino_ref_u_%s_" % ru, page, pages)
         kb = [nav] if nav else []
         kb.append([InlineKeyboardButton(text="◀️ Reytingga qaytish", callback_data="kino_ref_st_0")])
         return text, InlineKeyboardMarkup(inline_keyboard=kb)
+
+    # ---------- ➖ Hisobdan ayirish (to'lov qilingach) — faqat bot egasi ----------
+    def ref_back_kb(extra: list = None):
+        return InlineKeyboardMarkup(inline_keyboard=(extra or []) + [
+            [InlineKeyboardButton(text="◀️ Reytingga qaytish", callback_data="kino_ref_st_0")]])
+
+    async def ref_owner_only(callback: CallbackQuery) -> bool:
+        if is_bot_owner(info, callback.from_user.id):
+            return True
+        await callback.answer("Buni faqat bot egasi qila oladi.", show_alert=True)
+        return False
+
+    @dp.callback_query(F.data.startswith("kino_ref_mlist_"))
+    async def kino_ref_minus_list(callback: CallbackQuery, state: FSMContext):
+        if not await ref_owner_only(callback):
+            return
+        await state.clear()
+        names = info.get("user_usernames") or {}
+        people = sorted(((ru, ref_left(ru)) for ru, *_ in ref_rows() if ref_left(ru) > 0), key=lambda x: -x[1])
+        pages = max(1, (len(people) + 9) // 10)
+        page = max(0, min(int(callback.data.rsplit("_", 1)[1]), pages - 1))
+        rows = [[InlineKeyboardButton(text="%s — %d ta" % (str(names.get(ru) or ru)[:35], left),
+                                      callback_data="kino_ref_m_%s" % ru)]
+                for ru, left in people[page * 10:(page + 1) * 10]]
+        nav = ref_nav("kino_ref_mlist_", page, pages)
+        if nav:
+            rows.append(nav)
+        await callback.message.edit_text(
+            "➖ Kimning hisobidan ayiramiz?" if people else "Ayirish uchun qoldiq yo'q.", reply_markup=ref_back_kb(rows))
+        await callback.answer()
+
+    @dp.callback_query(F.data.startswith("kino_ref_m_"))
+    async def kino_ref_minus_pick(callback: CallbackQuery, state: FSMContext):
+        if not await ref_owner_only(callback):
+            return
+        ru = callback.data[len("kino_ref_m_"):]
+        await state.set_state(RefPay.amount)
+        await state.update_data(ref_uid=ru)
+        await callback.message.edit_text(
+            "👤 %s\nQoldiq: <b>%d</b> ta\n\n✍️ Nechta ayiramiz? Raqam yozing:" % (ref_who(ru), ref_left(ru)),
+            reply_markup=ref_back_kb())
+        await callback.answer()
+
+    @dp.message(RefPay.amount)
+    async def kino_ref_minus_amount(message: Message, state: FSMContext):
+        text = (message.text or "").strip()
+        if not is_bot_owner(info, message.from_user.id) or not re.fullmatch(r"[0-9]{1,9}", text):
+            await state.clear()
+            raise SkipHandler          # menyu tugmasi yoki boshqa xabar — odatdagidek ishlansin
+        ru = (await state.get_data()).get("ref_uid")
+        n, left = int(text), ref_left(ru)
+        if not 1 <= n <= left:
+            await message.answer("❌ 1 dan %d gacha raqam yozing." % left, reply_markup=ref_back_kb())
+            return
+        await state.clear()
+        key = uuid.uuid4().hex[:8]
+        info.setdefault("ref_paid", {})[ru] = ref_paid(ru) + n
+        info.setdefault("ref_paylog", []).append(
+            {"key": key, "uid": ru, "n": n, "ts": int(datetime.now().timestamp())})
+        save_data()
+        await message.answer(
+            "✅ Ayirildi: <b>%d</b> ta\n👤 %s\n💸 Jami to'langan: %d\n📌 Qoldi: <b>%d</b> ta"
+            % (n, ref_who(ru), ref_paid(ru), ref_left(ru)),
+            reply_markup=ref_back_kb([[InlineKeyboardButton(text="↩️ Xato bo'ldi — qaytarish",
+                                                           callback_data="kino_ref_undo_%s" % key)]]))
+
+    @dp.callback_query(F.data.startswith("kino_ref_undo_"))
+    async def kino_ref_minus_undo(callback: CallbackQuery):
+        if not await ref_owner_only(callback):
+            return
+        key = callback.data[len("kino_ref_undo_"):]
+        log = info.get("ref_paylog") or []
+        rec = next((r for r in log if r["key"] == key), None)
+        if not rec:
+            await callback.answer("Allaqachon qaytarilgan.", show_alert=True)
+            return
+        log.remove(rec)
+        info["ref_paid"][rec["uid"]] = max(0, ref_paid(rec["uid"]) - rec["n"])
+        save_data()
+        await callback.message.edit_text(
+            "↩️ Qaytarildi: %d ta\n👤 %s\n📌 Qoldi: <b>%d</b> ta" % (rec["n"], ref_who(rec["uid"]), ref_left(rec["uid"])),
+            reply_markup=ref_back_kb())
+        await callback.answer()
 
     @dp.callback_query(F.data.startswith("kino_ref_u_"))
     async def kino_ref_user_cb(callback: CallbackQuery):
@@ -11974,7 +12082,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
         names = info.get("user_usernames", {}) or {}
         out = _sb_io.StringIO()
         w = _sb_csv.writer(out)
-        w.writerow(["taklif_qilgan_id", "taklif_qilgan", "jami", "taklif_qilingan_id", "taklif_qilingan", "sana_vaqt"])
+        w.writerow(["taklif_qilgan_id", "taklif_qilgan", "jami", "taklif_qilingan_id", "taklif_qilingan", "sana_vaqt", "tolangan", "qoldi"])
 
         def safe(v):    # Excel'da formula bo'lib ketmasin
             v = str(v or "")
@@ -11982,7 +12090,7 @@ def setup_kino_bot(dp: Dispatcher, token: str):
 
         for ru, n, _wk, _b in ref_rows():
             for u in info["referrals"][ru]:
-                w.writerow([ru, safe(names.get(ru)), n, u, safe(names.get(str(u))), ref_when(u)])
+                w.writerow([ru, safe(names.get(ru)), n, u, safe(names.get(str(u))), ref_when(u), ref_paid(ru), ref_left(ru)])
         data = ("\ufeff" + out.getvalue()).encode("utf-8")
         await callback.message.answer_document(BufferedInputFile(data, filename="referal_statistika.csv"))
         await callback.answer()
