@@ -248,13 +248,15 @@ def anim_transform_markup(markup, emojis=None):
     return markup.model_copy(update={"inline_keyboard": rows}) if changed else None
 
 
-def anim_transform_reply(markup):
+def anim_transform_reply(markup, emojis=None, lmap=None):
     """Pastdagi doimiy menyu tugmalarida matn boshidagi oddiy emojini premium ikonkaga almashtiradi.
     Tugma bosilganda Telegram emojisiz matn yuboradi — uni ReplyLabelRestoreMiddleware asl holiga qaytaradi
     (shuning uchun «emojisiz matn -> asl matn» ro'yxati bazada saqlanadi). Noaniq (ikki xil asl matnga mos) tugmalarga tegilmaydi."""
-    emojis = data.get("anim_emojis") or {}
+    if emojis is None:                       # Bot Creator: umumiy kutubxona
+        emojis = data.get("anim_emojis") or {}
     keys = sorted(emojis, key=len, reverse=True)
-    lmap = data.setdefault("reply_label_map", {})
+    if lmap is None:
+        lmap = data.setdefault("reply_label_map", {})
     changed = False
     new_entry = False
     rows = []
@@ -295,6 +297,23 @@ class ReplyLabelRestoreMiddleware(BaseMiddleware):
                     event = event.model_copy(update={"text": orig})
         except Exception as e:
             logging.info(f"Menyu matnini tiklashda xato (e'tiborsiz): {e}")
+        return await handler(event, mw_data)
+
+
+class KinoReplyLabelRestoreMiddleware(BaseMiddleware):
+    """Kino botda premium ikonkali menyu tugmasi bosilganda kelgan matnni asl holiga qaytaradi."""
+    def __init__(self, token: str):
+        self.token = token
+
+    async def __call__(self, handler, event, mw_data):
+        try:
+            txt = getattr(event, "text", None)
+            if txt and isinstance(event, Message) and event.chat.type == "private":
+                orig = ((data["bots"].get(self.token) or {}).get("reply_label_map") or {}).get(txt)
+                if orig and orig != txt:
+                    event = event.model_copy(update={"text": orig})
+        except Exception as e:
+            logging.info(f"Kino menyu matnini tiklashda xato (e'tiborsiz): {e}")
         return await handler(event, mw_data)
 
 
@@ -609,8 +628,8 @@ _kino_anim_off = {}   # bot tokeni -> shu vaqtgacha (timestamp) animatsiyasiz yu
 async def kino_anim_middleware(make_request, bot, method):
     """Kino (media) botlari xabarlariga animatsiyali emoji qo'shadi (har bir botning o'z kutubxonasi: info["anim_emojis"],
     admin «📝 Matnlar → ✨ Animatsiyali emoji» bo'limida yoqadi): matn/izohdagi saqlangan emojilar -> <tg-emoji>,
-    inline tugma boshidagi emoji -> icon_custom_emoji_id. Telegram rad etsa (bot egasida Premium yo'q),
-    asl xabar yuboriladi va shu bot uchun 10 daqiqa animatsiya o'chib turadi. Menyu (reply) tugmalariga tegilmaydi."""
+    inline va menyu tugmasi boshidagi emoji -> icon_custom_emoji_id. Telegram rad etsa (bot egasida Premium yo'q),
+    asl xabar yuboriladi va shu bot uchun 10 daqiqa animatsiya o'chib turadi."""
     full = None
     try:
         tok = getattr(bot, "token", "")
@@ -622,6 +641,10 @@ async def kino_anim_middleware(make_request, bot, method):
             mk = getattr(method, "reply_markup", None)
             if isinstance(mk, InlineKeyboardMarkup):
                 am = anim_transform_markup(mk, lib)
+                if am is not None:
+                    upd["reply_markup"] = am
+            elif isinstance(mk, ReplyKeyboardMarkup):
+                am = anim_transform_reply(mk, lib, info.setdefault("reply_label_map", {}))
                 if am is not None:
                     upd["reply_markup"] = am
             if hasattr(method, "parse_mode") and not getattr(method, "entities", None) and not getattr(method, "caption_entities", None):
@@ -10898,6 +10921,8 @@ def setup_stars_bot(dp: Dispatcher, token: str):
 
 # ---------- Kino bot ----------
 def setup_kino_bot(dp: Dispatcher, token: str):
+    # ENG BIRINCHI: keyingi middleware va handlerlar tugma matnini emojisi bilan ko'rsin
+    dp.message.outer_middleware(KinoReplyLabelRestoreMiddleware(token))
     info = data["bots"][token]
     admin_id = info["admin_id"]
     info["stats"].setdefault("requests", 0)
